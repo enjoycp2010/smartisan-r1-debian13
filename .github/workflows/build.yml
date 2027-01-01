@@ -6,7 +6,7 @@ on:
       build_rootfs:
         description: "Build Debian 13 (Trixie) ARM64 rootfs"
         required: true
-        default: true
+        default: false
         type: boolean
       kernel_branch:
         description: "Kernel repo branch"
@@ -52,13 +52,19 @@ jobs:
           git clone --depth=1 \
             https://gitlab.com/tianshi12127/smartisan-r1_mainline-linux-firmware.git firmware
 
+      - name: Apply Smartisan R1 Audio (dual MAX98927) + 4K DisplayPort (PMI8998 PDPHY + TUSB544) patches
+        run: |
+          python3 scripts/apply_r1_patches.py kernel
+          git -C kernel diff --stat
+
       - name: Configure and build Linux 7.1 kernel + DTB + modules
         working-directory: kernel
         run: |
           mkdir -p out "$GITHUB_WORKSPACE/out/modules"
           cp arch/arm64/configs/sdm845-smartisan-trident.config out/.config
 
-          # Speed up CI build & avoid runner disk/RAM exhaustion (keep all drivers identical)
+          # Speed up CI build, modularize PAS remoteprocs so ADSP boots after rootfs mount,
+          # and enable PMI8998 TCPM + PDPHY + TUSB544 + SDM845 DisplayPort Alt Mode
           ./scripts/config --file out/.config \
             --disable DEBUG_INFO_BTF \
             --disable DEBUG_INFO_BTF_MODULES \
@@ -71,10 +77,21 @@ jobs:
             --enable BLK_DEV_SD \
             --enable FB_SIMPLE \
             --enable DRM_MSM \
+            --enable DRM_MSM_DP \
+            --enable DRM_DP_AUX_BUS \
+            --enable DRM_AUX_HPD_BRIDGE \
             --enable DRM_PANEL_MDSS_TD4362 \
             --enable USB_CONFIGFS_RNDIS \
             --enable USB_CONFIGFS_NCM \
-            --enable USB_CONFIGFS_ECM
+            --enable USB_CONFIGFS_ECM \
+            --module QCOM_Q6V5_PAS \
+            --module SND_SOC_MAX98927 \
+            --disable TYPEC_QCOM_PMI8998 \
+            --enable TYPEC \
+            --enable TYPEC_TCPM \
+            --enable TYPEC_DP_ALTMODE \
+            --enable TYPEC_QCOM_PMIC \
+            --enable TYPEC_MUX_TUSB1046
 
           make -j$(nproc) ARCH=arm64 SUBARCH=arm64 LLVM=1 O=out olddefconfig
           make -j$(nproc) ARCH=arm64 SUBARCH=arm64 LLVM=1 O=out Image.gz dtbs modules
