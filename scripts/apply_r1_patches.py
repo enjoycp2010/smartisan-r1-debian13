@@ -2,7 +2,7 @@
 """Apply Smartisan R1 (trident) Linux 7.1 kernel patches:
 1. Audio fixes:
    - Fix qcom-ngd-ctrl PDR/workqueue race so SLIMbus & WCD9340 enumerate reliably when ADSP is already up
-   - Disable buggy gpi_dma0/gpi_dma1 AND delete dmas/dma-names on i2c3/i2c12/i2c14 so all I2C buses use FIFO mode
+   - Disable gpi_dma0 & delete dmas/dma-names on i2c3/i2c12 (FIFO mode); keep gpi_dma1 enabled for i2c14 (a98000.i2c has FIFO_IF_DISABLE=1)
    - Hold gpio69 (ig_iovadd_enable) + gpio8 (ig_reset) HIGH and keep vreg_l21a_2p95 always-on so intelligo@5d does not clamp i2c-12 low
    - Fix QUATERNARY_MI2S RX/TX sd-lines (RX=0, TX=1 per factory dtbo)
    - Enable stereo dual MAX98927 (Left @ 0x39 + Right @ 0x3a) with sound-name-prefix
@@ -428,7 +428,9 @@ def patch_dts():
         "dts-l21a-always-on",
     )
 
-    # Delete dmas/dma-names on i2c3, i2c12, i2c14 so geni-i2c always uses FIFO mode (never defers on disabled gpi_dma)
+    # Delete dmas/dma-names on i2c3 and i2c12 so they run in FIFO mode.
+    # NOTE: i2c14 (a98000.i2c: touch + TUSB544) has FIFO_IF_DISABLE=1 in hardware
+    # and REQUIRES gpi_dma1 to probe!
     replace_once(
         dts,
         '''&i2c3 {
@@ -514,7 +516,7 @@ def patch_dts():
         "dts-max98927-right",
     )
 
-    # 2. Add TUSB544 redriver/mux @ 0x10 on i2c14 (and force FIFO mode)
+    # 2. Add TUSB544 redriver/mux @ 0x10 on i2c14 (uses gpi_dma1 because FIFO_IF_DISABLE=1 on a98000.i2c)
     replace_once(
         dts,
         '''&i2c14 {
@@ -523,8 +525,6 @@ def patch_dts():
         '''&i2c14 {
     status = "okay";
     clock-frequency = <400000>;
-    /delete-property/ dmas;
-    /delete-property/ dma-names;
 
     tusb544: typec-mux@10 {
         compatible = "ti,tusb544";
@@ -570,7 +570,7 @@ def patch_dts():
         "dts-mi2s-sd-lines",
     )
 
-    # 4. Disable buggy gpi_dma0 / gpi_dma1 so geni-i2c uses rock-solid FIFO mode
+    # 4. Disable gpi_dma0 (i2c3 uses FIFO mode), keep gpi_dma1 ENABLED (i2c14 has FIFO_IF_DISABLE=1!)
     replace_once(
         dts,
         '''&gpi_dma0 {
@@ -585,9 +585,9 @@ def patch_dts():
 };
 
 &gpi_dma1 {
-\tstatus = "disabled";
+\tstatus = "okay";
 };''',
-        "dts-disable-gpi-dma",
+        "dts-disable-gpi-dma0-keep-dma1",
     )
 
     # 5. Enable both stereo MAX98927 amps in speaker-dai-link
