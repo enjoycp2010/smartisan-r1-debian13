@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Apply Smartisan R1 (trident) Linux 7.1 kernel patches:
 1. Audio fixes:
-   - Disable buggy gpi_dma0/gpi_dma1 so i2c-12 (dual MAX98927) & i2c-14 (touch/TUSB544) use FIFO mode
+   - Fix qcom-ngd-ctrl PDR/workqueue race so SLIMbus & WCD9340 enumerate reliably when ADSP is already up
+   - Disable buggy gpi_dma0/gpi_dma1 AND delete dmas/dma-names on i2c3/i2c12/i2c14 so all I2C buses use FIFO mode
+   - Hold gpio69 (ig_iovadd_enable) + gpio8 (ig_reset) HIGH and keep vreg_l21a_2p95 always-on so intelligo@5d does not clamp i2c-12 low
    - Fix QUATERNARY_MI2S RX/TX sd-lines (RX=0, TX=1 per factory dtbo)
    - Enable stereo dual MAX98927 (Left @ 0x39 + Right @ 0x3a) with sound-name-prefix
 2. USB-C DisplayPort Alt Mode (4K60):
@@ -310,6 +312,62 @@ static const struct of_device_id qcom_pmic_typec_table[] = {
     )
 
 
+def patch_slim_ngd():
+    p = KDIR / "drivers/slimbus/qcom-ngd-ctrl.c"
+
+    # Remove INIT_WORK from child probe (moved to ctrl probe before SSR/PDR registration)
+    replace_once(
+        p,
+        '''\tINIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
+\tINIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
+\tctrl->mwq = create_singlethread_workqueue("ngd_master");''',
+        '''\tctrl->mwq = create_singlethread_workqueue("ngd_master");''',
+        "slim-ngd-rm-late-init-work",
+    )
+
+    # Initialize work structs before registering SSR notifier
+    replace_once(
+        p,
+        '''\tctrl->nb.notifier_call = qcom_slim_ngd_ssr_notify;
+\tctrl->notifier = qcom_register_ssr_notifier("lpass", &ctrl->nb);''',
+        '''\tINIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
+\tINIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
+
+\tctrl->nb.notifier_call = qcom_slim_ngd_ssr_notify;
+\tctrl->notifier = qcom_register_ssr_notifier("lpass", &ctrl->nb);''',
+        "slim-ngd-early-init-work",
+    )
+
+    # Register PDR lookup only AFTER qcom_slim_ngd child device & QMI/mwq are fully initialized
+    replace_once(
+        p,
+        '''\tpds = pdr_add_lookup(ctrl->pdr, "avs/audio", "msm/adsp/audio_pd");
+\tif (IS_ERR(pds) && PTR_ERR(pds) != -EALREADY) {
+\t\tret = dev_err_probe(dev, PTR_ERR(pds), "pdr add lookup failed\\n");
+\t\tgoto err_pdr_lookup;
+\t}
+
+\tplatform_driver_register(&qcom_slim_ngd_driver);
+\treturn of_qcom_slim_ngd_register(dev, ctrl);''',
+        '''\tplatform_driver_register(&qcom_slim_ngd_driver);
+\tret = of_qcom_slim_ngd_register(dev, ctrl);
+\tif (ret) {
+\t\tplatform_driver_unregister(&qcom_slim_ngd_driver);
+\t\tgoto err_pdr_lookup;
+\t}
+
+\tpds = pdr_add_lookup(ctrl->pdr, "avs/audio", "msm/adsp/audio_pd");
+\tif (IS_ERR(pds) && PTR_ERR(pds) != -EALREADY) {
+\t\tret = dev_err_probe(dev, PTR_ERR(pds), "pdr add lookup failed\\n");
+\t\tplatform_driver_unregister(&qcom_slim_ngd_driver);
+\t\tgoto err_pdr_lookup;
+\t}
+
+\treturn 0;''',
+        "slim-ngd-defer-pdr-lookup",
+    )
+
+
 def patch_dts():
     dts = KDIR / "arch/arm64/boot/dts/qcom/sdm845-smartisan-trident.dts"
     txt = dts.read_text(encoding="utf-8")
@@ -322,6 +380,111 @@ def patch_dts():
             "#include <dt-bindings/sound/qcom,q6voice.h>\n#include <dt-bindings/usb/pd.h>",
             "dts-pd-header",
         )
+
+    # 0. Keep Intelligo@5d on i2c-12 powered/un-clamped (factory dtbo fragment@60/61):
+    #    gpio69 (ig_iovadd_enable) HIGH + vreg_l21a_2p95 always-on + gpio8 (ig reset) HIGH
+    replace_once(
+        dts,
+        '''\tvph_pwr: vph-pwr-regulator {
+\t\tcompatible = "regulator-fixed";
+\t\tregulator-name = "vph_pwr";
+\t\tregulator-min-microvolt = <3700000>;
+\t\tregulator-max-microvolt = <3700000>;
+\t};''',
+        '''\tvph_pwr: vph-pwr-regulator {
+\t\tcompatible = "regulator-fixed";
+\t\tregulator-name = "vph_pwr";
+\t\tregulator-min-microvolt = <3700000>;
+\t\tregulator-max-microvolt = <3700000>;
+\t};
+
+\tig_iovadd_supply: ig-iovadd-regulator {
+\t\tcompatible = "regulator-fixed";
+\t\tregulator-name = "ig_iovadd_supply";
+\t\tregulator-min-microvolt = <1800000>;
+\t\tregulator-max-microvolt = <1800000>;
+\t\tgpio = <&tlmm 69 GPIO_ACTIVE_HIGH>;
+\t\tenable-active-high;
+\t\tregulator-always-on;
+\t\tregulator-boot-on;
+\t};''',
+        "dts-ig-iovadd-reg",
+    )
+
+    replace_once(
+        dts,
+        '''\t\tvreg_l21a_2p95: ldo21 {
+\t\t\tregulator-min-microvolt = <2704000>;
+\t\t\tregulator-max-microvolt = <2960000>;
+\t\t\tregulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+\t\t};''',
+        '''\t\tvreg_l21a_2p95: ldo21 {
+\t\t\tregulator-min-microvolt = <2704000>;
+\t\t\tregulator-max-microvolt = <2960000>;
+\t\t\tregulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+\t\t\tregulator-always-on;
+\t\t\tregulator-boot-on;
+\t\t};''',
+        "dts-l21a-always-on",
+    )
+
+    # Delete dmas/dma-names on i2c3, i2c12, i2c14 so geni-i2c always uses FIFO mode (never defers on disabled gpi_dma)
+    replace_once(
+        dts,
+        '''&i2c3 {
+\tclock-frequency = <400000>;
+
+\tstatus = "okay";''',
+        '''&i2c3 {
+\tclock-frequency = <400000>;
+\t/delete-property/ dmas;
+\t/delete-property/ dma-names;
+
+\tstatus = "okay";''',
+        "dts-i2c3-fifo",
+    )
+
+    replace_once(
+        dts,
+        '''&i2c12 {
+    status = "okay";
+    clock-frequency = <100000>;''',
+        '''&i2c12 {
+    status = "okay";
+    clock-frequency = <100000>;
+    /delete-property/ dmas;
+    /delete-property/ dma-names;''',
+        "dts-i2c12-fifo",
+    )
+
+    replace_once(
+        dts,
+        '''&qup_i2c12_default {
+\tdrive-strength = <2>;
+\tbias-disable;
+};''',
+        '''&qup_i2c12_default {
+\tdrive-strength = <2>;
+\tbias-pull-up;
+};''',
+        "dts-i2c12-pullup",
+    )
+
+    replace_once(
+        dts,
+        '''&tlmm {
+\tgpio-reserved-ranges = <0 4>, <81 4>;''',
+        '''&tlmm {
+\tgpio-reserved-ranges = <0 4>, <81 4>;
+
+\tig_reset_hog: ig-reset-hog {
+\t\tgpio-hog;
+\t\tgpios = <8 GPIO_ACTIVE_HIGH>;
+\t\toutput-high;
+\t\tline-name = "ig-reset-n";
+\t};''',
+        "dts-ig-reset-hog",
+    )
 
     # 1. Add sound-name-prefix to Left/Right MAX98927 amps
     replace_once(
@@ -351,7 +514,7 @@ def patch_dts():
         "dts-max98927-right",
     )
 
-    # 2. Add TUSB544 redriver/mux @ 0x10 on i2c14
+    # 2. Add TUSB544 redriver/mux @ 0x10 on i2c14 (and force FIFO mode)
     replace_once(
         dts,
         '''&i2c14 {
@@ -360,6 +523,8 @@ def patch_dts():
         '''&i2c14 {
     status = "okay";
     clock-frequency = <400000>;
+    /delete-property/ dmas;
+    /delete-property/ dma-names;
 
     tusb544: typec-mux@10 {
         compatible = "ti,tusb544";
@@ -579,5 +744,6 @@ def patch_dts():
 if __name__ == "__main__":
     patch_tusb544()
     patch_pmi8998_tcpm()
+    patch_slim_ngd()
     patch_dts()
     print("ALL SMARTISAN R1 AUDIO + DP PATCHES APPLIED SUCCESSFULLY!")
