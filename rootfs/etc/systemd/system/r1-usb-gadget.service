@@ -1,0 +1,12 @@
+[Unit]
+Description=Smartisan R1 USB Gadget Ethernet (RNDIS 172.16.42.1)
+After=network-pre.target
+Before=ssh.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/r1-usb-gadget.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

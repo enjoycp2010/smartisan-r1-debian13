@@ -1,0 +1,226 @@
+name: Build Smartisan R1 Linux 7.1 + Debian 13 ARM64
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_rootfs:
+        description: "Build Debian 13 (Trixie) ARM64 rootfs"
+        required: true
+        default: true
+        type: boolean
+      kernel_branch:
+        description: "Kernel repo branch"
+        required: true
+        default: "sdm845/7.1-dev"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache clang flex git kmod libelf-dev \
+            libncurses-dev libssl-dev lld llvm python3 rsync zstd \
+            debootstrap qemu-user-static binfmt-support dosfstools e2fsprogs ca-certificates curl
+          clang --version
+          ld.lld --version
+
+      - name: Clone Smartisan R1 mainline kernel (shallow)
+        run: |
+          git clone --depth=1 --branch "${{ inputs.kernel_branch }}" \
+            https://gitlab.com/tianshi12127/linux7.1.0-rc1_sdm845_smartisan-r1.git kernel
+
+      - name: Clone Smartisan R1 mainline firmware
+        run: |
+          git clone --depth=1 \
+            https://gitlab.com/tianshi12127/smartisan-r1_mainline-linux-firmware.git firmware
+
+      - name: Configure and build Linux 7.1 kernel + DTB + modules
+        working-directory: kernel
+        run: |
+          mkdir -p out
+          cp arch/arm64/configs/sdm845-smartisan-trident.config out/.config
+
+          # Speed up CI build & avoid runner disk/RAM exhaustion (keep all drivers identical)
+          ./scripts/config --file out/.config \
+            --disable DEBUG_INFO_BTF \
+            --disable DEBUG_INFO_BTF_MODULES \
+            --disable DEBUG_INFO_DWARF5 \
+            --enable DEBUG_INFO_NONE \
+            --enable DEVTMPFS \
+            --enable DEVTMPFS_MOUNT \
+            --enable EXT4_FS \
+            --enable SCSI_UFS_QCOM \
+            --enable BLK_DEV_SD \
+            --enable FB_SIMPLE \
+            --enable DRM_MSM \
+            --enable DRM_PANEL_MDSS_TD4362 \
+            --enable USB_CONFIGFS_RNDIS \
+            --enable USB_CONFIGFS_NCM \
+            --enable USB_CONFIGFS_ECM
+
+          make -j$(nproc) ARCH=arm64 SUBARCH=arm64 LLVM=1 O=out olddefconfig
+          make -j$(nproc) ARCH=arm64 SUBARCH=arm64 LLVM=1 O=out Image.gz dtbs modules
+
+          mkdir -p ../out/modules
+          make ARCH=arm64 SUBARCH=arm64 LLVM=1 O=out modules_install INSTALL_MOD_PATH=../out/modules
+
+          # Verify expected outputs
+          ls -lh out/arch/arm64/boot/Image.gz out/arch/arm64/boot/dts/qcom/sdm845-smartisan-trident.dtb
+          echo "KREL=$(make -s ARCH=arm64 LLVM=1 O=out kernelrelease)" | tee ../out/krel.txt
+
+      - name: Pack Android boot_v0.img for QC_Reference_Phone ABL
+        run: |
+          mkdir -p out
+          cat kernel/out/arch/arm64/boot/Image.gz \
+              kernel/out/arch/arm64/boot/dts/qcom/sdm845-smartisan-trident.dtb \
+              > out/Image.gz-dtb
+
+          python3 scripts/mkbootimg_v0.py \
+            --kernel out/Image.gz-dtb \
+            --cmdline "root=PARTLABEL=win rw rootwait init=/sbin/init console=tty0 console=ttyMSM0,115200n8 clk_ignore_unused pd_ignore_unused swiotlb=2048 log_buf_len=12M panic=10" \
+            --output out/linux71-trident-boot.img
+
+          ls -lh out/linux71-trident-boot.img
+          sha256sum out/linux71-trident-boot.img | tee out/linux71-trident-boot.img.sha256
+
+      - name: Upload boot image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smartisan-r1-linux71-boot
+          path: |
+            out/linux71-trident-boot.img
+            out/linux71-trident-boot.img.sha256
+            out/krel.txt
+          retention-days: 14
+
+      - name: Build Debian 13 (Trixie) ARM64 rootfs
+        if: ${{ inputs.build_rootfs }}
+        run: |
+          set -euo pipefail
+          ROOTFS="$PWD/out/rootfs"
+          mkdir -p "$ROOTFS"
+
+          sudo debootstrap --arch=arm64 --foreign --variant=minbase \
+            --components=main,contrib,non-free,non-free-firmware \
+            trixie "$ROOTFS" http://deb.debian.org/debian
+
+          sudo cp /usr/bin/qemu-aarch64-static "$ROOTFS/usr/bin/"
+          sudo chroot "$ROOTFS" /debootstrap/debootstrap --second-stage
+
+          # Ensure DNS works inside chroot (ubuntu-24.04 runner uses systemd-resolved stub)
+          sudo cp -f /etc/resolv.conf "$ROOTFS/etc/resolv.conf.bak" 2>/dev/null || true
+          sudo rm -f "$ROOTFS/etc/resolv.conf"
+          printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" | sudo tee "$ROOTFS/etc/resolv.conf" >/dev/null
+
+          # Configure APT sources
+          sudo tee "$ROOTFS/etc/apt/sources.list" >/dev/null <<'EOF'
+          deb http://deb.debian.org/debian trixie main contrib non-free non-free-firmware
+          deb http://deb.debian.org/debian trixie-updates main contrib non-free non-free-firmware
+          deb http://security.debian.org/debian-security trixie-security main contrib non-free non-free-firmware
+          EOF
+
+          # Mount pseudo filesystems for chroot
+          sudo mount -t proc proc "$ROOTFS/proc"
+          sudo mount -t sysfs sysfs "$ROOTFS/sys"
+          sudo mount -o bind /dev "$ROOTFS/dev"
+          sudo mount -o bind /dev/pts "$ROOTFS/dev/pts"
+          cleanup() {
+            sudo umount "$ROOTFS/dev/pts" || true
+            sudo umount "$ROOTFS/dev" || true
+            sudo umount "$ROOTFS/sys" || true
+            sudo umount "$ROOTFS/proc" || true
+          }
+          trap cleanup EXIT
+
+          sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get update
+          sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            systemd systemd-sysv systemd-timesyncd udev dbus kmod iproute2 iputils-ping \
+            openssh-server network-manager wpasupplicant iw \
+            sudo curl ca-certificates git vim-tiny nano less htop zstd locales tzdata \
+            python3 python3-pip python3-venv bluez rfkill
+
+          # Install firmware and Qualcomm userspace helper packages if present in trixie
+          for pkg in firmware-atheros firmware-qcom-soc qrtr-tools rmtfs tqftpserv protection-domain-mapper pd-mapper; do
+            sudo chroot "$ROOTFS" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg" || echo "WARN: skipped $pkg"
+          done
+
+          # Hostname & hosts
+          echo "smartisan-r1" | sudo tee "$ROOTFS/etc/hostname" >/dev/null
+          sudo tee "$ROOTFS/etc/hosts" >/dev/null <<'EOF'
+          127.0.0.1 localhost
+          127.0.1.1 smartisan-r1
+          EOF
+
+          # fstab targeting sda17 (PARTLABEL=win)
+          sudo tee "$ROOTFS/etc/fstab" >/dev/null <<'EOF'
+          PARTLABEL=win  /  ext4  defaults,noatime  0  1
+          EOF
+
+          # Default user: debian / debian (passwordless sudo)
+          sudo chroot "$ROOTFS" useradd -m -s /bin/bash -G sudo,netdev,plugdev,video,input,audio debian || true
+          echo "debian:debian" | sudo chroot "$ROOTFS" chpasswd
+          echo "root:debian" | sudo chroot "$ROOTFS" chpasswd
+          echo "debian ALL=(ALL) NOPASSWD:ALL" | sudo tee "$ROOTFS/etc/sudoers.d/90-debian" >/dev/null
+          sudo chmod 440 "$ROOTFS/etc/sudoers.d/90-debian"
+
+          # Enable SSH (including password auth for initial USB setup)
+          sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' "$ROOTFS/etc/ssh/sshd_config"
+          sudo chroot "$ROOTFS" systemctl enable ssh NetworkManager || true
+
+          # Enable Qualcomm services if installed
+          for svc in rmtfs tqftpserv pd-mapper qrtr-ns; do
+            sudo chroot "$ROOTFS" systemctl enable "$svc" 2>/dev/null || true
+          done
+
+          # Install kernel modules
+          sudo mkdir -p "$ROOTFS/usr/lib/modules"
+          sudo cp -a out/modules/lib/modules/* "$ROOTFS/usr/lib/modules/"
+
+          # Install Smartisan R1 mainline firmware (including fixed wlanmdsp.mbn!)
+          sudo mkdir -p "$ROOTFS/usr/lib/firmware"
+          sudo cp -a firmware/lib/firmware/* "$ROOTFS/usr/lib/firmware/"
+
+          # Install USB Gadget Ethernet service for guaranteed first-boot SSH (172.16.42.1)
+          sudo install -m 0755 scripts/usb-gadget-net.sh "$ROOTFS/usr/local/sbin/r1-usb-gadget.sh"
+          sudo install -m 0644 rootfs/etc/systemd/system/r1-usb-gadget.service "$ROOTFS/etc/systemd/system/r1-usb-gadget.service"
+          sudo chroot "$ROOTFS" systemctl enable r1-usb-gadget.service || true
+
+          # Clean APT cache and remove qemu static helper
+          sudo chroot "$ROOTFS" apt-get clean
+          sudo rm -f "$ROOTFS/usr/bin/qemu-aarch64-static" "$ROOTFS/etc/resolv.conf.bak"
+
+          cleanup
+          trap - EXIT
+
+          # Pack rootfs preserving ownership, permissions, symlinks, xattrs
+          sudo tar --numeric-owner --xattrs -C "$ROOTFS" -cf - . | zstd -T0 -9 -o out/debian13-trident-rootfs.tar.zst
+          ls -lh out/debian13-trident-rootfs.tar.zst
+          sha256sum out/debian13-trident-rootfs.tar.zst | tee out/debian13-trident-rootfs.tar.zst.sha256
+
+      - name: Upload Debian 13 rootfs artifact
+        if: ${{ inputs.build_rootfs }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: smartisan-r1-debian13-rootfs
+          path: |
+            out/debian13-trident-rootfs.tar.zst
+            out/debian13-trident-rootfs.tar.zst.sha256
+          retention-days: 14
