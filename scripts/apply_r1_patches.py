@@ -1089,10 +1089,189 @@ def patch_dts():
     )
 
 
+def patch_dp_audio_fixes():
+    # 1. drm_hdmi_audio_helper.c (upstream fix 0101):
+    #    hdmi-codec runs .hw_params BEFORE q6afe_dai_prepare(). Without .hw_params,
+    #    msm_dp_audio_prepare() never configures the DP audio engine before AFE port
+    #    0x6020 DEVICE_START, causing ADSP to time out (-110) and reject retries (0x9).
+    p_helper = KDIR / "drivers/gpu/drm/display/drm_hdmi_audio_helper.c"
+    replace_once(
+        p_helper,
+        '''static const struct hdmi_codec_ops drm_connector_hdmi_audio_ops = {
+\t.audio_startup = drm_connector_hdmi_audio_startup,
+\t.prepare = drm_connector_hdmi_audio_prepare,''',
+        '''static const struct hdmi_codec_ops drm_connector_hdmi_audio_ops = {
+\t.audio_startup = drm_connector_hdmi_audio_startup,
+\t.hw_params = drm_connector_hdmi_audio_prepare,
+\t.prepare = drm_connector_hdmi_audio_prepare,''',
+        "dp-audio-helper-hw-params",
+    )
+
+    # 2. dp_audio.c (upstream d858770e86e7 / 0148 + trace log):
+    #    Return 0 instead of -EINVAL when cable is disconnected so PipeWire keeps the profile.
+    p_dp = KDIR / "drivers/gpu/drm/msm/dp/dp_audio.c"
+    replace_once(
+        p_dp,
+        '''\tif (!msm_dp_display->power_on) {
+\t\trc = -EINVAL;
+\t\tgoto end;
+\t}''',
+        '''\tif (!msm_dp_display->power_on)
+\t\tgoto end;''',
+        "dp-audio-unplugged-ret0",
+    )
+    replace_once(
+        p_dp,
+        '''\tmsm_dp_audio_enable(audio, true);
+\tmsm_dp_display_signal_audio_start(msm_dp_display);
+\tmsm_dp_display->audio_enabled = true;''',
+        '''\tmsm_dp_audio_enable(audio, true);
+\tmsm_dp_display_signal_audio_start(msm_dp_display);
+\tmsm_dp_display->audio_enabled = true;
+\tdev_info(&audio->pdev->dev,
+\t\t "dp_audio_prepare: power_on=%d ch=%u bw=0x%x lanes=%u\\n",
+\t\t msm_dp_display->power_on, audio->channels,
+\t\t audio->msm_dp_audio.bw_code, audio->msm_dp_audio.lane_count);''',
+        "dp-audio-prepare-log",
+    )
+
+    # 3. q6afe-dai.c (patch 0102):
+    #    Clear is_port_started after stop in prepare, and stop DISPLAY_PORT_RX in hw_free
+    #    BEFORE msm_dp_audio_shutdown() disables the DP audio clock.
+    p_dai = KDIR / "sound/soc/qcom/qdsp6/q6afe-dai.c"
+    replace_once(
+        p_dai,
+        '''\t\tif (rc < 0) {
+\t\t\tdev_err(dai->dev, "fail to close AFE port (%d)\\n", rc);
+\t\t\treturn rc;
+\t\t}
+\t}
+
+\tswitch (dai->id) {''',
+        '''\t\tif (rc < 0) {
+\t\t\tdev_err(dai->dev, "fail to close AFE port (%d)\\n", rc);
+\t\t\treturn rc;
+\t\t}
+\t\tdai_data->is_port_started[dai->id] = false;
+\t}
+
+\tswitch (dai->id) {''',
+        "q6afe-dai-clear-started",
+    )
+    replace_once(
+        p_dai,
+        '''\tdai_data->is_port_started[dai->id] = true;
+
+\treturn 0;
+}
+
+static int q6slim_set_channel_map(''',
+        '''\tdai_data->is_port_started[dai->id] = true;
+
+\treturn 0;
+}
+
+static int q6hdmi_dai_hw_free(struct snd_pcm_substream *substream,
+\t\t\t      struct snd_soc_dai *dai)
+{
+\tstruct q6afe_dai_data *dai_data = dev_get_drvdata(dai->dev);
+\tint ret;
+
+\tif (dai->id != DISPLAY_PORT_RX || !dai_data->is_port_started[dai->id])
+\t\treturn 0;
+
+\t/* Stop AFE before the DP codec shutdown disables its audio clock. */
+\tret = q6afe_port_stop(dai_data->port[dai->id]);
+\tif (ret < 0)
+\t\treturn ret;
+
+\tdai_data->is_port_started[dai->id] = false;
+
+\treturn 0;
+}
+
+static int q6slim_set_channel_map(''',
+        "q6afe-dai-dp-hw-free",
+    )
+    replace_once(
+        p_dai,
+        '''static const struct snd_soc_dai_ops q6hdmi_ops = {
+\t.probe\t\t\t= msm_dai_q6_dai_probe,
+\t.remove\t\t\t= msm_dai_q6_dai_remove,
+\t.prepare\t\t= q6afe_dai_prepare,
+\t.hw_params\t\t= q6hdmi_hw_params,
+\t.shutdown\t\t= q6afe_dai_shutdown,
+};''',
+        '''static const struct snd_soc_dai_ops q6hdmi_ops = {
+\t.probe\t\t\t= msm_dai_q6_dai_probe,
+\t.remove\t\t\t= msm_dai_q6_dai_remove,
+\t.prepare\t\t= q6afe_dai_prepare,
+\t.hw_params\t\t= q6hdmi_hw_params,
+\t.hw_free\t\t= q6hdmi_dai_hw_free,
+\t.shutdown\t\t= q6afe_dai_shutdown,
+};''',
+        "q6afe-dai-dp-ops",
+    )
+
+    # 4. q6asm-dai.c (patch 0103):
+    #    Reset queue_ptr on STOP so reusing the PCM handle never stalls.
+    p_asm = KDIR / "sound/soc/qcom/qdsp6/q6asm-dai.c"
+    replace_once(
+        p_asm,
+        '''\tcase SNDRV_PCM_TRIGGER_STOP:
+\t\t// prtd->state = Q6ASM_STREAM_STOPPED;
+\t\tret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
+\t\t\t\t       CMD_EOS);
+\t\tbreak;''',
+        '''\tcase SNDRV_PCM_TRIGGER_STOP:
+\t\t// prtd->state = Q6ASM_STREAM_STOPPED;
+\t\tret = q6asm_cmd_nowait(prtd->audio_client, prtd->stream_id,
+\t\t\t\t       CMD_EOS);
+\t\tprtd->queue_ptr = 0;
+\t\tbreak;''',
+        "q6asm-dai-reset-queue-ptr",
+    )
+
+    # 5. q6afe.c: log DP port cfg + distinguish set_param_v2 vs DEVICE_START failures
+    p_afe = KDIR / "sound/soc/qcom/qdsp6/q6afe.c"
+    replace_once(
+        p_afe,
+        '''\tret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
+\t\t\t\t       AFE_MODULE_AUDIO_DEV_INTERFACE,
+\t\t\t\t       sizeof(port->port_cfg));
+\tif (ret) {
+\t\tdev_err(afe->dev, "AFE enable for port 0x%x failed %d\\n",
+\t\t\tport_id, ret);
+\t\treturn ret;
+\t}''',
+        '''\tif (port_id == AFE_PORT_ID_HDMI_OVER_DP_RX)
+\t\tdev_info(afe->dev,
+\t\t\t "AFE DP start: port=0x%x param=0x%x ver=%u dt=%u ca=%u sr=%u bw=%u sz=%zu\\n",
+\t\t\t port_id, param_id,
+\t\t\t port->port_cfg.hdmi_multi_ch.hdmi_cfg_minor_version,
+\t\t\t port->port_cfg.hdmi_multi_ch.datatype,
+\t\t\t port->port_cfg.hdmi_multi_ch.channel_allocation,
+\t\t\t port->port_cfg.hdmi_multi_ch.sample_rate,
+\t\t\t port->port_cfg.hdmi_multi_ch.bit_width,
+\t\t\t sizeof(port->port_cfg));
+
+\tret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
+\t\t\t\t       AFE_MODULE_AUDIO_DEV_INTERFACE,
+\t\t\t\t       sizeof(port->port_cfg));
+\tif (ret) {
+\t\tdev_err(afe->dev, "AFE set_param_v2 for port 0x%x failed %d\\n",
+\t\t\tport_id, ret);
+\t\treturn ret;
+\t}''',
+        "q6afe-dp-start-log",
+    )
+
+
 if __name__ == "__main__":
     patch_tusb544()
     patch_dp_altmode()
     patch_sdm845_audio_dp()
+    patch_dp_audio_fixes()
     patch_pmi8998_tcpm()
     patch_slim_ngd()
     patch_dts()
