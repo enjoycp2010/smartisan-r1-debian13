@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply Smartisan R1 (trident) Linux 7.1 kernel patches (Golden v7.1):
+"""Apply Smartisan R1 (trident) Linux 7.1 kernel patches (Golden v7.2):
 1. Audio fixes:
    - Fix qcom-ngd-ctrl PDR/workqueue race so SLIMbus & WCD9340 enumerate reliably when ADSP is already up
    - Disable gpi_dma0 & delete dmas/dma-names on i2c3/i2c12 (FIFO mode); keep gpi_dma1 enabled for i2c14 (a98000.i2c has FIFO_IF_DISABLE=1)
@@ -16,7 +16,9 @@
    - Fix phy-qcom-qmp-combo.c USB3 PCS SW_PWRDN restore + retry loop across dwc3_core_soft_reset() PHYSOFTRST window + idempotent pipe_clk tracking (eliminates phy init timeout, pipe_clk double-disable WARN, and xHCI MFINDEX=0 lockup)
    - Fix usb_1_qmpphy vdda-phy/vdda-pll supply mapping and remove bogus qcom,snps-dwc3 compatible on &usb_1
    - Add PMI8998 SMB2 Type-C + PDPHY TCPM backend to qcom_pmic_tcpm
-3. Display/Touch/RTC stability:
+3. Display/Touch/Thermals/RTC stability:
+   - Fix pmi8998_wled qcom,enabled-strings from <0 1 2> to <1 2 3> matching factory dtbo led-strings-list = [01 02 03] & ABL (eliminates 31,730/s wled_ovp_irq 68% CPU0 storm, 61C heat, and lights all 3 physical LED strings)
+   - Fix SDM845 DPU 4.0 video-mode CTL_FLUSH zombie bits (e.g. LM_1 = 0x80) left by dpu_encoder_helper_phys_cleanup() after INTF timing stop, and match wait_for_commit_done() mask to vblank_irq pending_flush (restores smooth 60 FPS TV output with zero vblank timeouts and zero taskbar flicker)
    - Keep vreg_l14a_1p88 always-on (shared by panel & TUSB544) while keeping stock early touchscreen@4b probe (guaranteed touch registration on every cold boot)
    - Remove allow-set-time from &pm8998_rtc to stop 5,000 lines/hour TZ-blocked SPMI 0x6046 write spam
    - Fix cont_splash_mem no-map & pmi8998_wled duplicate num-strings boot warnings
@@ -1276,13 +1278,16 @@ def patch_dts():
         "dts-cont-splash-no-map",
     )
 
-    # Remove redundant qcom,num-strings alongside qcom,enabled-strings on pmi8998_wled
+    # Fix pmi8998_wled string indices to match factory dtbo led-strings-list = [01 02 03]
+    # (0-based sink indices 1, 2, 3 -> WLED4_SINK_REG_CURR_SINK = 0xe0, matching ABL;
+    # String 0 is physically unconnected on Smartisan R1, so <0 1 2> drove an open string
+    # and triggered 31,730 wled_ovp_irq/sec = 68% CPU0 load & 61C heat!) and drop dup num-strings.
     replace_once(
         dts,
         '''    qcom,enabled-strings = <0 1 2>;        /* 对应 led-strings-list = [01 02 03] */
     qcom,num-strings = <3>;                /* 使用3串 */''',
-        '''    qcom,enabled-strings = <0 1 2>;        /* 对应 led-strings-list = [01 02 03] */''',
-        "dts-wled-drop-dup-num-strings",
+        '''    qcom,enabled-strings = <1 2 3>;        /* 原厂 dtbo led-strings-list = [01 02 03] (0-based, String 0 未接) */''',
+        "dts-wled-fix-strings-123",
     )
 
     # Remove allow-set-time on pm8998_rtc (TZ write-protects SPMI 0x6046, causing ~5,000 log lines/hr)
@@ -1863,13 +1868,116 @@ static int q6slim_set_channel_map(''',
     )
 
 
+def patch_dpu_sdm845_ctl_flush():
+    """Fix SDM845 (DPU 4.0) DP video-mode vblank timeout: 80 (stale CTL_FLUSH bit).
+
+    1. On DPU < 5 (legacy non-Active CTL where reset_intf_cfg == NULL),
+       dpu_encoder_phys_vid_disable() stops INTF timing BEFORE calling
+       dpu_encoder_helper_phys_cleanup(). Calling trigger_flush() afterwards
+       writes old LM/SSPP bits (e.g. LM_1 = 0x80 from fbcon->kwin modeset) into
+       CTL_FLUSH while INTF is stopped; CTL_SW_RESET does not clear CTL_FLUSH on
+       SDM845, so when CTL_3 is reused with LM_2+LM_5, bit 0x80 stays set forever
+       and stalls every single TV frame for 50ms (~13 FPS + taskbar flicker).
+       Fix: clear stale pending_flush first, and skip post-disable video-mode
+       trigger_flush/trigger_start on legacy non-Active CTL.
+    2. In dpu_encoder_phys_vid_wait_for_commit_done(), check only the current
+       commit's pending_flush bits (matching dpu_encoder_phys_vid_vblank_irq)
+       rather than requiring all 32 bits of CTL_FLUSH == 0.
+    """
+    p_enc = KDIR / "drivers/gpu/drm/msm/disp/dpu1/dpu_encoder.c"
+    replace_once(
+        p_enc,
+        '''\tctl->ops.reset(ctl);
+
+\tdpu_encoder_helper_reset_mixers(phys_enc);''',
+        '''\tctl->ops.reset(ctl);
+\tctl->ops.clear_pending_flush(ctl);
+
+\tdpu_encoder_helper_reset_mixers(phys_enc);''',
+        "dpu-cleanup-clear-stale-pending-flush",
+    )
+    replace_once(
+        p_enc,
+        '''\tif (ctl->ops.reset_intf_cfg)
+\t\tctl->ops.reset_intf_cfg(ctl, &intf_cfg);
+
+\tctl->ops.trigger_flush(ctl);
+\tctl->ops.trigger_start(ctl);
+\tctl->ops.clear_pending_flush(ctl);''',
+        '''\tif (ctl->ops.reset_intf_cfg)
+\t\tctl->ops.reset_intf_cfg(ctl, &intf_cfg);
+
+\t/*
+\t * Legacy non-Active CTL (DPU < 5, reset_intf_cfg == NULL) in video mode
+\t * already disabled INTF timing; writing CTL_FLUSH here leaves unflushable
+\t * orphan LM/SSPP bits stuck across subsequent modesets.
+\t */
+\tif (ctl->ops.reset_intf_cfg || phys_enc->intf_mode != INTF_MODE_VIDEO) {
+\t\tctl->ops.trigger_flush(ctl);
+\t\tctl->ops.trigger_start(ctl);
+\t}
+\tctl->ops.clear_pending_flush(ctl);''',
+        "dpu-cleanup-skip-legacy-vid-flush",
+    )
+
+    p_vid = KDIR / "drivers/gpu/drm/msm/disp/dpu1/dpu_encoder_phys_vid.c"
+    replace_once(
+        p_vid,
+        '''static int dpu_encoder_phys_vid_wait_for_commit_done(
+\t\tstruct dpu_encoder_phys *phys_enc)
+{
+\tstruct dpu_hw_ctl *hw_ctl = phys_enc->hw_ctl;
+\tint ret;
+
+\tif (!hw_ctl)
+\t\treturn 0;
+
+\tret = wait_event_timeout(phys_enc->pending_kickoff_wq,
+\t\t(hw_ctl->ops.get_flush_register(hw_ctl) == 0),
+\t\tmsecs_to_jiffies(50));
+\tif (ret <= 0) {
+\t\tDPU_ERROR("vblank timeout: %x\\n", hw_ctl->ops.get_flush_register(hw_ctl));
+\t\treturn -ETIMEDOUT;
+\t}
+
+\treturn 0;
+}''',
+        '''static int dpu_encoder_phys_vid_wait_for_commit_done(
+\t\tstruct dpu_encoder_phys *phys_enc)
+{
+\tstruct dpu_hw_ctl *hw_ctl = phys_enc->hw_ctl;
+\tu32 pending_flush;
+\tint ret;
+
+\tif (!hw_ctl)
+\t\treturn 0;
+
+\tpending_flush = hw_ctl->ops.get_pending_flush ?
+\t\t\thw_ctl->ops.get_pending_flush(hw_ctl) : ~0U;
+
+\tret = wait_event_timeout(phys_enc->pending_kickoff_wq,
+\t\t!(hw_ctl->ops.get_flush_register(hw_ctl) & pending_flush),
+\t\tmsecs_to_jiffies(50));
+\tif (ret <= 0) {
+\t\tDPU_ERROR("vblank timeout: %x (pending %x)\\n",
+\t\t\t  hw_ctl->ops.get_flush_register(hw_ctl), pending_flush);
+\t\treturn -ETIMEDOUT;
+\t}
+
+\treturn 0;
+}''',
+        "dpu-vid-wait-commit-check-pending-mask",
+    )
+
+
 if __name__ == "__main__":
     patch_tusb544()
     patch_dp_altmode()
     patch_qmp_combo_usb_fix()
+    patch_dpu_sdm845_ctl_flush()
     patch_sdm845_audio_dp()
     patch_dp_audio_fixes()
     patch_pmi8998_tcpm()
     patch_slim_ngd()
     patch_dts()
-    print("ALL SMARTISAN R1 v7.1 KERNEL PATCHES APPLIED SUCCESSFULLY!")
+    print("ALL SMARTISAN R1 v7.2 KERNEL PATCHES APPLIED SUCCESSFULLY!")
