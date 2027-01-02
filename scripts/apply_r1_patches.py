@@ -7,9 +7,11 @@
    - Fix QUATERNARY_MI2S RX/TX sd-lines (RX=0, TX=1 per factory dtbo)
    - Enable stereo dual MAX98927 (Left @ 0x39 + Right @ 0x3a) with sound-name-prefix
 2. USB-C DisplayPort Alt Mode (4K60):
-   - Extend tusb1046.c with ti,tusb544 support (reg 0x0A HPDIN_OVERRIDE + reg 0x13 AUX_SBU_OVR)
+   - Extend tusb1046.c with ti,tusb544 support (reg 0x0A HPDIN_OVERRIDE + reg 0x13 AUX_SBU_OVR + board AUX/DP GPIOs)
+   - Fix displayport.c dp_altmode_configured() to route mux BEFORE firing HPD=1 and prefer Pin C (4-lane DP)
    - Add PMI8998 SMB2 Type-C + PDPHY TCPM backend to qcom_pmic_tcpm
-   - Wire mdss_dp (4 lanes) + usb_1_qmpphy + tusb544@10 + pmi8998_typec (0x1300 + 0x1700) in DTS
+   - Wire mdss_dp (4 lanes + #sound-dai-cells=<0>) + DisplayPort Playback audio DAI + usb_1_qmpphy + tusb544@10 + pmi8998_typec (0x1300 + 0x1700) in DTS
+   - Replace bogus OnePlus 6 alert-slider with real Smartisan R1 Idea Pills key (gpio37)
 """
 import pathlib
 import shutil
@@ -70,6 +72,12 @@ def patch_tusb544():
 \tstruct typec_switch_dev *sw;
 \tstruct typec_mux_dev *mux;
 \tstruct gpio_desc *dvdd_en;
+\tstruct gpio_desc *dp_sw;
+\tstruct gpio_desc *uart_sel;
+\tstruct gpio_desc *aux_sel;
+\tstruct gpio_desc *aux_en;
+\tstruct gpio_desc *ti_aux_sel;
+\tstruct gpio_desc *ti_aux_oe;
 \tbool is_tusb544;
 \tenum typec_orientation orientation;
 \tunsigned long mode;
@@ -128,6 +136,21 @@ static int tusb544_apply_locked(struct tusb1046_priv *priv)
 \t\t priv->mode, flipped, ctl, aux);
 
 \tif (is_dp) {
+\t\t/* Drive board DP/AUX mux GPIOs BEFORE enabling TUSB544 & HPD */
+\t\tif (priv->uart_sel)
+\t\t\tgpiod_set_value_cansleep(priv->uart_sel, 0);
+\t\tif (priv->dp_sw)
+\t\t\tgpiod_set_value_cansleep(priv->dp_sw, 1);
+\t\tif (priv->ti_aux_oe)
+\t\t\tgpiod_set_value_cansleep(priv->ti_aux_oe, 0);
+\t\tif (priv->ti_aux_sel)
+\t\t\tgpiod_set_value_cansleep(priv->ti_aux_sel, 1);
+\t\tif (priv->aux_en)
+\t\t\tgpiod_set_value_cansleep(priv->aux_en, 0);
+\t\t/* Verified live on Smartisan R1: gpio51=0 for CC2 (reverse), 1 for CC1 (normal) */
+\t\tif (priv->aux_sel)
+\t\t\tgpiod_set_value_cansleep(priv->aux_sel, flipped ? 0 : 1);
+
 \t\tret = i2c_smbus_write_byte_data(client, TUSB1046_REG_GENERAL, ctl);
 \t\tif (ret)
 \t\t\treturn ret;
@@ -137,7 +160,12 @@ static int tusb544_apply_locked(struct tusb1046_priv *priv)
 \t\tret = i2c_smbus_write_byte_data(client, TUSB544_REG_DP_AUX, aux);
 \t\tif (ret)
 \t\t\treturn ret;
-\t\treturn i2c_smbus_write_byte_data(client, TUSB1046_REG_GENERAL, ctl);
+\t\tret = i2c_smbus_write_byte_data(client, TUSB1046_REG_GENERAL, ctl);
+\t\tif (priv->dp_sw)
+\t\t\tgpiod_set_value_cansleep(priv->dp_sw, 0);
+\t\tif (priv->ti_aux_sel)
+\t\t\tgpiod_set_value_cansleep(priv->ti_aux_sel, 0);
+\t\treturn ret;
 \t}
 }''',
         "tusb544-priv",
@@ -211,6 +239,30 @@ static int tusb544_apply_locked(struct tusb1046_priv *priv)
 \t\tif (IS_ERR(priv->dvdd_en))
 \t\t\treturn dev_err_probe(dev, PTR_ERR(priv->dvdd_en),
 \t\t\t\t\t     "failed to get dvdd-en gpio\\n");
+\t\tpriv->dp_sw = devm_gpiod_get_optional(dev, "dp-sw", GPIOD_OUT_LOW);
+\t\tif (IS_ERR(priv->dp_sw))
+\t\t\treturn dev_err_probe(dev, PTR_ERR(priv->dp_sw),
+\t\t\t\t\t     "failed to get dp-sw gpio\\n");
+\t\tpriv->uart_sel = devm_gpiod_get_optional(dev, "uart-sel", GPIOD_OUT_LOW);
+\t\tif (IS_ERR(priv->uart_sel))
+\t\t\treturn dev_err_probe(dev, PTR_ERR(priv->uart_sel),
+\t\t\t\t\t     "failed to get uart-sel gpio\\n");
+\t\tpriv->aux_sel = devm_gpiod_get_optional(dev, "aux-sel", GPIOD_OUT_LOW);
+\t\tif (IS_ERR(priv->aux_sel))
+\t\t\treturn dev_err_probe(dev, PTR_ERR(priv->aux_sel),
+\t\t\t\t\t     "failed to get aux-sel gpio\\n");
+\t\tpriv->aux_en = devm_gpiod_get_optional(dev, "aux-en", GPIOD_OUT_LOW);
+\t\tif (IS_ERR(priv->aux_en))
+\t\t\treturn dev_err_probe(dev, PTR_ERR(priv->aux_en),
+\t\t\t\t\t     "failed to get aux-en gpio\\n");
+\t\tpriv->ti_aux_sel = devm_gpiod_get_optional(dev, "ti-aux-sel", GPIOD_OUT_LOW);
+\t\tif (IS_ERR(priv->ti_aux_sel))
+\t\t\treturn dev_err_probe(dev, PTR_ERR(priv->ti_aux_sel),
+\t\t\t\t\t     "failed to get ti-aux-sel gpio\\n");
+\t\tpriv->ti_aux_oe = devm_gpiod_get_optional(dev, "ti-aux-oe", GPIOD_OUT_LOW);
+\t\tif (IS_ERR(priv->ti_aux_oe))
+\t\t\treturn dev_err_probe(dev, PTR_ERR(priv->ti_aux_oe),
+\t\t\t\t\t     "failed to get ti-aux-oe gpio\\n");
 \t\tdev_info(dev, "TI TUSB544 Type-C DisplayPort redriver/mux ready\\n");
 \t}
 
@@ -365,6 +417,124 @@ def patch_slim_ngd():
 
 \treturn 0;''',
         "slim-ngd-defer-pdr-lookup",
+    )
+
+
+def patch_dp_altmode():
+    p = KDIR / "drivers/usb/typec/altmodes/displayport.c"
+
+    # 1. Prefer 4-lane DP Pin Assignment C when available (even if dock sets PREFER_MULTI_FUNC; USB 2.0 still works!)
+    replace_once(
+        p,
+        '''\tif (!DP_CONF_GET_PIN_ASSIGN(dp->data.conf)) {
+\t\t/* Is USB together with DP preferred */
+\t\tif (dp->data.status & DP_STATUS_PREFER_MULTI_FUNC &&
+\t\t    pin_assign & DP_PIN_ASSIGN_MULTI_FUNC_MASK)
+\t\t\tpin_assign &= DP_PIN_ASSIGN_MULTI_FUNC_MASK;
+\t\telse if (pin_assign & DP_PIN_ASSIGN_DP_ONLY_MASK) {''',
+        '''\tif (!DP_CONF_GET_PIN_ASSIGN(dp->data.conf)) {
+\t\t/* Prefer 4-lane DP Pin Assignment C for reliable 4K/TV output (USB 2.0 remains active) */
+\t\tif (pin_assign & BIT(DP_PIN_ASSIGN_C))
+\t\t\tpin_assign = BIT(DP_PIN_ASSIGN_C);
+\t\telse if (dp->data.status & DP_STATUS_PREFER_MULTI_FUNC &&
+\t\t    pin_assign & DP_PIN_ASSIGN_MULTI_FUNC_MASK)
+\t\t\tpin_assign &= DP_PIN_ASSIGN_MULTI_FUNC_MASK;
+\t\telse if (pin_assign & DP_PIN_ASSIGN_DP_ONLY_MASK) {''',
+        "dp-altmode-prefer-pin-c",
+    )
+
+    # 2. Route Type-C mux (TUSB544 + AUX GPIOs + QMPPHY) BEFORE signaling HPD=1 to msm_dp
+    replace_once(
+        p,
+        '''static int dp_altmode_configured(struct dp_altmode *dp)
+{
+\tsysfs_notify(&dp->alt->dev.kobj, "displayport", "configuration");
+\tsysfs_notify(&dp->alt->dev.kobj, "displayport", "pin_assignment");
+\t/*
+\t * If the DFP_D/UFP_D sends a change in HPD when first notifying the
+\t * DisplayPort driver that it is connected, then we wait until
+\t * configuration is complete to signal HPD.
+\t */
+\tif (dp->pending_hpd) {
+\t\tdrm_connector_oob_hotplug_event(dp->connector_fwnode,
+\t\t\t\t\t\tconnector_status_connected);
+\t\tsysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
+\t\tdp->pending_hpd = false;
+\t\tif (dp->pending_irq_hpd) {
+\t\t\tdp->irq_hpd_count++;
+\t\t\tsysfs_notify(&dp->alt->dev.kobj, "displayport", "irq_hpd");
+\t\t\tdp->pending_irq_hpd = false;
+\t\t}
+\t}
+
+\treturn dp_altmode_notify(dp);
+}''',
+        '''static int dp_altmode_configured(struct dp_altmode *dp)
+{
+\tint ret;
+
+\tsysfs_notify(&dp->alt->dev.kobj, "displayport", "configuration");
+\tsysfs_notify(&dp->alt->dev.kobj, "displayport", "pin_assignment");
+
+\t/* Route external mux/redriver (TUSB544) and AUX GPIOs BEFORE asserting HPD to DRM */
+\tret = dp_altmode_notify(dp);
+
+\t/*
+\t * If the DFP_D/UFP_D sends a change in HPD when first notifying the
+\t * DisplayPort driver that it is connected, then we wait until
+\t * configuration and mux routing are complete to signal HPD.
+\t */
+\tif (dp->pending_hpd) {
+\t\tdrm_connector_oob_hotplug_event(dp->connector_fwnode,
+\t\t\t\t\t\tconnector_status_connected);
+\t\tsysfs_notify(&dp->alt->dev.kobj, "displayport", "hpd");
+\t\tdp->pending_hpd = false;
+\t\tif (dp->pending_irq_hpd) {
+\t\t\tdp->irq_hpd_count++;
+\t\t\tsysfs_notify(&dp->alt->dev.kobj, "displayport", "irq_hpd");
+\t\t\tdp->pending_irq_hpd = false;
+\t\t}
+\t}
+
+\treturn ret;
+}''',
+        "dp-altmode-notify-before-hpd",
+    )
+
+
+def patch_sdm845_audio_dp():
+    p = KDIR / "sound/soc/qcom/sdm845.c"
+    replace_once(
+        p,
+        '''\tcase QUATERNARY_MI2S_RX:
+\tcase SECONDARY_MI2S_RX:
+\t\tbreak;''',
+        '''\tcase QUATERNARY_MI2S_RX:
+\tcase SECONDARY_MI2S_RX:
+\tcase DISPLAY_PORT_RX:
+\t\tbreak;''',
+        "sdm845-hw-params-dp",
+    )
+    replace_once(
+        p,
+        '''\tcase QUATERNARY_MI2S_RX:
+\t\tcodec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;''',
+        '''\tcase DISPLAY_PORT_RX:
+\t\tbreak;
+\tcase QUATERNARY_MI2S_RX:
+\t\tcodec_dai_fmt |= SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_I2S;''',
+        "sdm845-startup-dp",
+    )
+    replace_once(
+        p,
+        '''\tcase SLIMBUS_0_RX...SLIMBUS_6_TX:
+\tcase QUATERNARY_MI2S_RX:
+\t\tbreak;''',
+        '''\tcase SLIMBUS_0_RX...SLIMBUS_6_TX:
+\tcase QUATERNARY_MI2S_RX:
+\tcase DISPLAY_PORT_RX:
+\t\tbreak;''',
+        "sdm845-shutdown-dp",
     )
 
 
@@ -532,6 +702,12 @@ def patch_dts():
         orientation-switch;
         mode-switch;
         dvdd-en-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>;
+        dp-sw-gpios = <&tlmm 88 GPIO_ACTIVE_HIGH>;
+        uart-sel-gpios = <&tlmm 103 GPIO_ACTIVE_HIGH>;
+        aux-sel-gpios = <&tlmm 51 GPIO_ACTIVE_HIGH>;
+        aux-en-gpios = <&tlmm 43 GPIO_ACTIVE_HIGH>;
+        ti-aux-sel-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
+        ti-aux-oe-gpios = <&tlmm 87 GPIO_ACTIVE_HIGH>;
 
         port {
             tusb544_in: endpoint {
@@ -603,7 +779,178 @@ def patch_dts():
         "dts-stereo-speakers",
     )
 
-    # 6. Wire PMI8998 Type-C + PDPHY (0x1300 + 0x1700), usb_1_qmpphy, and mdss_dp (4K60)
+    # 6. Wire DisplayPort audio DAI link + remove bogus alert-slider + add real Idea Pills key (gpio37) + drop bogus ts_1p8_supply
+    replace_once(
+        dts,
+        '''\t/*
+\t * The touchscreen regulator seems to be controlled somehow by a gpio.
+\t * Model it as a fixed regulator and keep it on. Without schematics we
+\t * don't know how this is actually wired up...
+\t */
+\tts_1p8_supply: ts-1p8-regulator {
+\t\tcompatible = "regulator-fixed";
+\t\tregulator-name = "ts_1p8_supply";
+
+\t\tregulator-min-microvolt = <1800000>;
+\t\tregulator-max-microvolt = <1800000>;
+
+\t\tgpio = <&tlmm 88 0>;
+\t\tenable-active-high;
+\t};
+
+''',
+        "",
+        "dts-drop-bogus-ts-1p8-gpio88",
+    )
+
+    replace_once(
+        dts,
+        '''\talert-slider {
+\t\tcompatible = "gpio-keys";
+\t\tlabel = "Alert slider";
+
+\t\tpinctrl-0 = <&alert_slider_default>;
+\t\tpinctrl-names = "default";
+
+\t\tswitch-top {
+\t\t\tlabel = "Silent";
+\t\t\tlinux,input-type = <EV_ABS>;
+\t\t\tlinux,code = <ABS_SND_PROFILE>;
+\t\t\tlinux,input-value = <SND_PROFILE_SILENT>;
+\t\t\tgpios = <&tlmm 126 GPIO_ACTIVE_LOW>;
+\t\t\tlinux,can-disable;
+\t\t};
+
+\t\tswitch-middle {
+\t\t\tlabel = "Vibrate";
+\t\t\tlinux,input-type = <EV_ABS>;
+\t\t\tlinux,code = <ABS_SND_PROFILE>;
+\t\t\tlinux,input-value = <SND_PROFILE_VIBRATE>;
+\t\t\tgpios = <&tlmm 52 GPIO_ACTIVE_LOW>;
+\t\t\tlinux,can-disable;
+\t\t};
+
+\t\tswitch-bottom {
+\t\t\tlabel = "Ring";
+\t\t\tlinux,input-type = <EV_ABS>;
+\t\t\tlinux,code = <ABS_SND_PROFILE>;
+\t\t\tlinux,input-value = <SND_PROFILE_RING>;
+\t\t\tgpios = <&tlmm 24 GPIO_ACTIVE_LOW>;
+\t\t\tlinux,can-disable;
+\t\t};
+\t};
+
+''',
+        "",
+        "dts-drop-bogus-alert-slider",
+    )
+
+    replace_once(
+        dts,
+        '''\t/* ====== 警告滑块 ====== */
+\talert_slider_default: alert-slider-default-state {
+\t\tpins = "gpio126", "gpio52", "gpio24";
+\t\tfunction = "gpio";
+\t\tdrive-strength = <2>;
+\t\tbias-disable;
+\t};''',
+        '''\t/* ====== 闪念胶囊键 (原厂 dtbo fragment@29/73: gpio37) ====== */
+\tshortcuts_gpio_default: shortcuts-gpio-default-state {
+\t\tpins = "gpio37";
+\t\tfunction = "gpio";
+\t\tdrive-strength = <2>;
+\t\tbias-pull-up;
+\t};''',
+        "dts-shortcuts-pinctrl",
+    )
+
+    replace_once(
+        dts,
+        '''\tgpio-keys {
+\t\tcompatible = "gpio-keys";
+\t\tlabel = "Volume keys";
+\t\tautorepeat;
+
+\t\tpinctrl-names = "default";
+\t\tpinctrl-0 = <&volume_down_gpio>;
+
+\t\tkey-vol-down {
+\t\t\tlabel = "Volume down";
+\t\t\tlinux,code = <KEY_VOLUMEDOWN>;
+\t\t\tgpios = <&pm8998_gpios 6 GPIO_ACTIVE_LOW>;
+\t\t\tdebounce-interval = <15>;
+\t\t};
+\t};''',
+        '''\tgpio-keys {
+\t\tcompatible = "gpio-keys";
+\t\tlabel = "Volume keys";
+\t\tautorepeat;
+
+\t\tpinctrl-names = "default";
+\t\tpinctrl-0 = <&volume_down_gpio &shortcuts_gpio_default>;
+
+\t\tkey-vol-down {
+\t\t\tlabel = "Volume down";
+\t\t\tlinux,code = <KEY_VOLUMEDOWN>;
+\t\t\tgpios = <&pm8998_gpios 6 GPIO_ACTIVE_LOW>;
+\t\t\tdebounce-interval = <15>;
+\t\t};
+
+\t\tkey-shortcuts {
+\t\t\tlabel = "Idea Pills";
+\t\t\tlinux,code = <KEY_CAMERA>;
+\t\t\tgpios = <&tlmm 37 GPIO_ACTIVE_LOW>;
+\t\t\tdebounce-interval = <15>;
+\t\t};
+\t};''',
+        "dts-idea-pills-key",
+    )
+
+    replace_once(
+        dts,
+        '''\tslimcap3-dai-link {
+\t\tlink-name = "SLIM Capture 3";
+\t\tcpu {
+\t\t\tsound-dai = <&q6afedai SLIMBUS_2_TX>;
+\t\t};
+\t\tplatform {
+\t\t\tsound-dai = <&q6routing>;
+\t\t};
+\t\tcodec {
+\t\t\tsound-dai = <&wcd9340 5>;
+\t\t};
+\t};
+};''',
+        '''\tslimcap3-dai-link {
+\t\tlink-name = "SLIM Capture 3";
+\t\tcpu {
+\t\t\tsound-dai = <&q6afedai SLIMBUS_2_TX>;
+\t\t};
+\t\tplatform {
+\t\t\tsound-dai = <&q6routing>;
+\t\t};
+\t\tcodec {
+\t\t\tsound-dai = <&wcd9340 5>;
+\t\t};
+\t};
+
+\tdp-dai-link {
+\t\tlink-name = "DisplayPort Playback";
+\t\tcpu {
+\t\t\tsound-dai = <&q6afedai DISPLAY_PORT_RX>;
+\t\t};
+\t\tplatform {
+\t\t\tsound-dai = <&q6routing>;
+\t\t};
+\t\tcodec {
+\t\t\tsound-dai = <&mdss_dp>;
+\t\t};
+\t};
+};''',
+        "dts-dp-audio-dai-link",
+    )
+
+    # 7. Wire PMI8998 Type-C + PDPHY (0x1300 + 0x1700), usb_1_qmpphy, and mdss_dp (4K60)
     replace_once(
         dts,
         '''&pmi8998_typec {
@@ -630,6 +977,7 @@ def patch_dts():
 \t};
 };''',
         '''&mdss_dp {
+\t#sound-dai-cells = <0>;
 \tstatus = "okay";
 };
 
@@ -743,7 +1091,9 @@ def patch_dts():
 
 if __name__ == "__main__":
     patch_tusb544()
+    patch_dp_altmode()
+    patch_sdm845_audio_dp()
     patch_pmi8998_tcpm()
     patch_slim_ngd()
     patch_dts()
-    print("ALL SMARTISAN R1 AUDIO + DP PATCHES APPLIED SUCCESSFULLY!")
+    print("ALL SMARTISAN R1 AUDIO + DP + SIDE KEY PATCHES APPLIED SUCCESSFULLY!")
