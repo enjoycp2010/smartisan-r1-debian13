@@ -1,16 +1,24 @@
 #!/usr/bin/env python3
-"""Apply Smartisan R1 (trident) Linux 7.1 kernel patches:
+"""Apply Smartisan R1 (trident) Linux 7.1 kernel patches (Golden v7):
 1. Audio fixes:
    - Fix qcom-ngd-ctrl PDR/workqueue race so SLIMbus & WCD9340 enumerate reliably when ADSP is already up
    - Disable gpi_dma0 & delete dmas/dma-names on i2c3/i2c12 (FIFO mode); keep gpi_dma1 enabled for i2c14 (a98000.i2c has FIFO_IF_DISABLE=1)
    - Hold gpio69 (ig_iovadd_enable) + gpio8 (ig_reset) HIGH and keep vreg_l21a_2p95 always-on so intelligo@5d does not clamp i2c-12 low
    - Fix QUATERNARY_MI2S RX/TX sd-lines (RX=0, TX=1 per factory dtbo)
    - Enable stereo dual MAX98927 (Left @ 0x39 + Right @ 0x3a) with sound-name-prefix
-2. USB-C DisplayPort Alt Mode (4K60):
-   - Extend tusb1046.c with ti,tusb544 support (reg 0x0A HPDIN_OVERRIDE + reg 0x13 AUX_SBU_OVR + board AUX/DP GPIOs)
-   - Fix displayport.c dp_altmode_configured() to route mux BEFORE firing HPD=1 and prefer Pin C (4-lane DP)
+   - Fix HDMI/DP stereo TV audio (.hw_params in drm_hdmi_audio_helper, q6afe-dai hw_free, q6asm-dai queue_ptr) and return -ENODEV in dp_audio_prepare when unplugged to avoid 15s ADSP boot stall
+2. USB-C DisplayPort Alt Mode + Dock USB 3.0/2.0 Host + Blind CC1/CC2 Plug-in:
+   - Extend tusb1046.c with ti,tusb544 support matching Smartisan R1 production hardware calibration:
+     gpio103(uart-sel)=1 (UART off on DVT2/MP), pm8998_17(mic-sel)=0 (MIC off), pmi8998_10(usbc-asel)=0 (USB D+/D-),
+     gpio51=0 + gpio88=1 (FSA850 Hi-Z), gpio86=1 + gpio87=1 (ext SBU switch Hi-Z), vddio=vreg_l14a_1p88,
+     and Smartisan EQ/HPD/AUX registers (0x0A/0x0C/0x10/0x11/0x13/0x20-0x23) for both CC1 & CC2
+   - Fix displayport.c dp_altmode_configured() to route mux BEFORE firing HPD=1 (keeping upstream Pin D multi-function preference so docks get 2-lane DP + USB 3.0 + USB 2.0 while pure 4K60 monitors still get 4-lane Pin C)
+   - Fix phy-qcom-qmp-combo.c USB3 PCS SW_PWRDN restore on re-init while DP keeps init_count>0 (fixes phy init timeout & pipe_clk double-disable WARN)
+   - Fix usb_1_qmpphy vdda-phy/vdda-pll supply mapping and remove bogus qcom,snps-dwc3 compatible on &usb_1
    - Add PMI8998 SMB2 Type-C + PDPHY TCPM backend to qcom_pmic_tcpm
-   - Wire mdss_dp (4 lanes + #sound-dai-cells=<0>) + DisplayPort Playback audio DAI + usb_1_qmpphy + tusb544@10 + pmi8998_typec (0x1300 + 0x1700) in DTS
+3. Display/Touch/RTC stability:
+   - Keep vreg_l14a_1p88 always-on and wire synaptics_tcm_i2c as a drm_panel_follower of display_panel so disabling DSI-1 (Idea Pills key) cleanly suspends touch without clamping i2c-14 / TUSB544
+   - Remove allow-set-time from &pm8998_rtc to stop 5,000 lines/hour TZ-blocked SPMI 0x6046 write spam
    - Replace bogus OnePlus 6 alert-slider with real Smartisan R1 Idea Pills key (gpio37)
 """
 import pathlib
@@ -34,17 +42,26 @@ def patch_tusb544():
     p = KDIR / "drivers/usb/typec/mux/tusb1046.c"
     txt = p.read_text(encoding="utf-8")
 
-    # Add gpio/consumer header & TUSB544 registers
+    # Add gpio/regulator headers & TUSB544 registers
     replace_once(
         p,
         '#include <linux/mutex.h>\n\n#define TUSB1046_REG_GENERAL 0xa\n\n/* General register bits */\n#define TUSB1046_GENERAL_FLIPSEL BIT(2)\n#define TUSB1046_GENERAL_CTLSEL  GENMASK(1, 0)',
         '''#include <linux/mutex.h>
 #include <linux/gpio/consumer.h>
+#include <linux/regulator/consumer.h>
 
 #define TUSB1046_REG_GENERAL 0xa
+#define TUSB544_REG_GENERAL6 0x0c
+#define TUSB544_REG_DP_EQ0   0x10
+#define TUSB544_REG_DP_EQ1   0x11
 #define TUSB544_REG_DP_AUX   0x13
+#define TUSB544_REG_USB_EQ0  0x20
+#define TUSB544_REG_USB_EQ1  0x21
+#define TUSB544_REG_USB_CFG0 0x22
+#define TUSB544_REG_USB_CFG1 0x23
 
 /* General register bits */
+#define TUSB544_GENERAL_EQ_OVR    BIT(4)
 #define TUSB544_GENERAL_HPDIN_OVR BIT(3)
 #define TUSB1046_GENERAL_FLIPSEL  BIT(2)
 #define TUSB1046_GENERAL_CTLSEL   GENMASK(1, 0)
@@ -74,17 +91,34 @@ def patch_tusb544():
 \tstruct gpio_desc *dvdd_en;
 \tstruct gpio_desc *dp_sw;
 \tstruct gpio_desc *uart_sel;
+\tstruct gpio_desc *mic_sel;
+\tstruct gpio_desc *usbc_asel;
 \tstruct gpio_desc *aux_sel;
-\tstruct gpio_desc *aux_en;
 \tstruct gpio_desc *ti_aux_sel;
 \tstruct gpio_desc *ti_aux_oe;
 \tbool is_tusb544;
 \tenum typec_orientation orientation;
 \tunsigned long mode;
+\tint cc1_aux_sel;
+\tint cc1_ti_aux_sel;
+\tint cc1_aux_ovr;
+\tint cc1_flip;
 
 \t/* Lock General register during accesses */
 \tstruct mutex general_reg_lock;
 };
+
+static void tusb544_apply_eq_locked(struct i2c_client *client)
+{
+\t/* Smartisan R1 production TUSB544 board trace EQ tuning (drivers/misc/tusb544.c) */
+\ti2c_smbus_write_byte_data(client, TUSB544_REG_GENERAL6, 0x60);
+\ti2c_smbus_write_byte_data(client, TUSB544_REG_DP_EQ0,   0x99);
+\ti2c_smbus_write_byte_data(client, TUSB544_REG_DP_EQ1,   0x99);
+\ti2c_smbus_write_byte_data(client, TUSB544_REG_USB_EQ0,  0x22);
+\ti2c_smbus_write_byte_data(client, TUSB544_REG_USB_EQ1,  0xff);
+\ti2c_smbus_write_byte_data(client, TUSB544_REG_USB_CFG0, 0x84);
+\ti2c_smbus_write_byte_data(client, TUSB544_REG_USB_CFG1, 0x03);
+}
 
 static int tusb544_apply_locked(struct tusb1046_priv *priv)
 {
@@ -121,36 +155,47 @@ static int tusb544_apply_locked(struct tusb1046_priv *priv)
 \tif (aux < 0)
 \t\treturn aux;
 
-\tctl &= ~(TUSB544_GENERAL_HPDIN_OVR | TUSB1046_GENERAL_FLIPSEL | TUSB1046_GENERAL_CTLSEL);
-\tctl |= mode_bits;
-\tif (flipped)
+\tctl &= ~(TUSB544_GENERAL_EQ_OVR | TUSB544_GENERAL_HPDIN_OVR |
+\t\t TUSB1046_GENERAL_FLIPSEL | TUSB1046_GENERAL_CTLSEL);
+\tctl |= TUSB544_GENERAL_EQ_OVR | mode_bits;
+\tif (flipped || (is_dp && priv->cc1_flip))
 \t\tctl |= TUSB1046_GENERAL_FLIPSEL;
 \tif (is_dp)
 \t\tctl |= TUSB544_GENERAL_HPDIN_OVR;
 
 \taux &= ~TUSB544_AUX_SBU_OVR_MASK;
 \tif (is_dp)
-\t\taux |= flipped ? TUSB544_AUX_SBU_OVR_CC2 : TUSB544_AUX_SBU_OVR_CC1;
+\t\taux |= flipped ? TUSB544_AUX_SBU_OVR_CC2 : (priv->cc1_aux_ovr & TUSB544_AUX_SBU_OVR_MASK);
 
 \tdev_info(dev, "tusb544 route: mode=%lu flipped=%d ctl=0x%02x aux=0x%02x\\n",
 \t\t priv->mode, flipped, ctl, aux);
 
-\tif (is_dp) {
-\t\t/* Drive board DP/AUX mux GPIOs BEFORE enabling TUSB544 & HPD */
-\t\tif (priv->uart_sel)
-\t\t\tgpiod_set_value_cansleep(priv->uart_sel, 0);
-\t\tif (priv->dp_sw)
-\t\t\tgpiod_set_value_cansleep(priv->dp_sw, 1);
-\t\tif (priv->ti_aux_oe)
-\t\t\tgpiod_set_value_cansleep(priv->ti_aux_oe, 0);
-\t\tif (priv->ti_aux_sel)
-\t\t\tgpiod_set_value_cansleep(priv->ti_aux_sel, 1);
-\t\tif (priv->aux_en)
-\t\t\tgpiod_set_value_cansleep(priv->aux_en, 0);
-\t\t/* Verified live on Smartisan R1: gpio51=0 for CC2 (reverse), 1 for CC1 (normal) */
-\t\tif (priv->aux_sel)
-\t\t\tgpiod_set_value_cansleep(priv->aux_sel, flipped ? 0 : 1);
+\t/*
+\t * Smartisan R1 DVT2/MP Type-C switch states (verified from official kernel):
+\t * - uart_sel (gpio103) = 1: disable UART on Type-C connector
+\t * - mic_sel (pm8998 gpio17) = 0: disable analog MIC switch on SBU
+\t * - usbc_asel (pmi8998 gpio10) = 0: route USB D+/D- (not analog audio)
+\t * - aux_sel (gpio51) = 0 & dp_sw (gpio88) = 1: FSA850 SBU switch Hi-Z
+\t * - ti_aux_oe (gpio87) = 1: external SBU switch disabled (TUSB544 handles SBU)
+\t */
+\tif (priv->uart_sel)
+\t\tgpiod_set_value_cansleep(priv->uart_sel, 1);
+\tif (priv->mic_sel)
+\t\tgpiod_set_value_cansleep(priv->mic_sel, 0);
+\tif (priv->usbc_asel)
+\t\tgpiod_set_value_cansleep(priv->usbc_asel, 0);
+\tif (priv->dp_sw)
+\t\tgpiod_set_value_cansleep(priv->dp_sw, 1);
+\tif (priv->ti_aux_oe)
+\t\tgpiod_set_value_cansleep(priv->ti_aux_oe, 1);
+\tif (priv->ti_aux_sel)
+\t\tgpiod_set_value_cansleep(priv->ti_aux_sel, flipped ? 1 : priv->cc1_ti_aux_sel);
+\tif (priv->aux_sel)
+\t\tgpiod_set_value_cansleep(priv->aux_sel, flipped ? 0 : priv->cc1_aux_sel);
 
+\ttusb544_apply_eq_locked(client);
+
+\tif (is_dp) {
 \t\tret = i2c_smbus_write_byte_data(client, TUSB1046_REG_GENERAL, ctl);
 \t\tif (ret)
 \t\t\treturn ret;
@@ -160,14 +205,39 @@ static int tusb544_apply_locked(struct tusb1046_priv *priv)
 \t\tret = i2c_smbus_write_byte_data(client, TUSB544_REG_DP_AUX, aux);
 \t\tif (ret)
 \t\t\treturn ret;
-\t\tret = i2c_smbus_write_byte_data(client, TUSB1046_REG_GENERAL, ctl);
-\t\tif (priv->dp_sw)
-\t\t\tgpiod_set_value_cansleep(priv->dp_sw, 0);
-\t\tif (priv->ti_aux_sel)
-\t\t\tgpiod_set_value_cansleep(priv->ti_aux_sel, 0);
-\t\treturn ret;
+\t\treturn i2c_smbus_write_byte_data(client, TUSB1046_REG_GENERAL, ctl);
 \t}
-}''',
+}
+
+static ssize_t tusb544_cc1_show(struct device *dev,
+\t\t\t\tstruct device_attribute *attr, char *buf)
+{
+\tstruct tusb1046_priv *priv = dev_get_drvdata(dev);
+
+\treturn sysfs_emit(buf, "aux_sel=%d ti_aux_sel=%d aux_ovr=0x%02x flip=%d\\n",
+\t\t\t  priv->cc1_aux_sel, priv->cc1_ti_aux_sel,
+\t\t\t  priv->cc1_aux_ovr, priv->cc1_flip);
+}
+
+static ssize_t tusb544_cc1_store(struct device *dev,
+\t\t\t\t struct device_attribute *attr,
+\t\t\t\t const char *buf, size_t count)
+{
+\tstruct tusb1046_priv *priv = dev_get_drvdata(dev);
+\tint a, t, o, f;
+
+\tif (sscanf(buf, "%d %d %i %d", &a, &t, &o, &f) != 4)
+\t\treturn -EINVAL;
+\tmutex_lock(&priv->general_reg_lock);
+\tpriv->cc1_aux_sel = !!a;
+\tpriv->cc1_ti_aux_sel = !!t;
+\tpriv->cc1_aux_ovr = o & TUSB544_AUX_SBU_OVR_MASK;
+\tpriv->cc1_flip = !!f;
+\ttusb544_apply_locked(priv);
+\tmutex_unlock(&priv->general_reg_lock);
+\treturn count;
+}
+static DEVICE_ATTR_RW(tusb544_cc1);''',
         "tusb544-priv",
     )
 
@@ -234,35 +304,50 @@ static int tusb544_apply_locked(struct tusb1046_priv *priv)
 \tpriv->is_tusb544 = of_device_is_compatible(dev->of_node, "ti,tusb544");
 \tpriv->mode = TYPEC_STATE_USB;
 \tpriv->orientation = TYPEC_ORIENTATION_NORMAL;
+\tpriv->cc1_aux_sel = 0;
+\tpriv->cc1_ti_aux_sel = 1;
+\tpriv->cc1_aux_ovr = TUSB544_AUX_SBU_OVR_CC1;
+\tpriv->cc1_flip = 0;
 \tif (priv->is_tusb544) {
+\t\tret = devm_regulator_get_enable_optional(dev, "vddio");
+\t\tif (ret && ret != -ENODEV)
+\t\t\treturn dev_err_probe(dev, ret, "failed to enable vddio\\n");
 \t\tpriv->dvdd_en = devm_gpiod_get_optional(dev, "dvdd-en", GPIOD_OUT_HIGH);
 \t\tif (IS_ERR(priv->dvdd_en))
 \t\t\treturn dev_err_probe(dev, PTR_ERR(priv->dvdd_en),
 \t\t\t\t\t     "failed to get dvdd-en gpio\\n");
-\t\tpriv->dp_sw = devm_gpiod_get_optional(dev, "dp-sw", GPIOD_OUT_LOW);
+\t\tpriv->dp_sw = devm_gpiod_get_optional(dev, "dp-sw", GPIOD_OUT_HIGH);
 \t\tif (IS_ERR(priv->dp_sw))
 \t\t\treturn dev_err_probe(dev, PTR_ERR(priv->dp_sw),
 \t\t\t\t\t     "failed to get dp-sw gpio\\n");
-\t\tpriv->uart_sel = devm_gpiod_get_optional(dev, "uart-sel", GPIOD_OUT_LOW);
+\t\tpriv->uart_sel = devm_gpiod_get_optional(dev, "uart-sel", GPIOD_OUT_HIGH);
 \t\tif (IS_ERR(priv->uart_sel))
 \t\t\treturn dev_err_probe(dev, PTR_ERR(priv->uart_sel),
 \t\t\t\t\t     "failed to get uart-sel gpio\\n");
+\t\tpriv->mic_sel = devm_gpiod_get_optional(dev, "mic-sel", GPIOD_OUT_LOW);
+\t\tif (IS_ERR(priv->mic_sel))
+\t\t\treturn dev_err_probe(dev, PTR_ERR(priv->mic_sel),
+\t\t\t\t\t     "failed to get mic-sel gpio\\n");
+\t\tpriv->usbc_asel = devm_gpiod_get_optional(dev, "usbc-asel", GPIOD_OUT_LOW);
+\t\tif (IS_ERR(priv->usbc_asel))
+\t\t\treturn dev_err_probe(dev, PTR_ERR(priv->usbc_asel),
+\t\t\t\t\t     "failed to get usbc-asel gpio\\n");
 \t\tpriv->aux_sel = devm_gpiod_get_optional(dev, "aux-sel", GPIOD_OUT_LOW);
 \t\tif (IS_ERR(priv->aux_sel))
 \t\t\treturn dev_err_probe(dev, PTR_ERR(priv->aux_sel),
 \t\t\t\t\t     "failed to get aux-sel gpio\\n");
-\t\tpriv->aux_en = devm_gpiod_get_optional(dev, "aux-en", GPIOD_OUT_LOW);
-\t\tif (IS_ERR(priv->aux_en))
-\t\t\treturn dev_err_probe(dev, PTR_ERR(priv->aux_en),
-\t\t\t\t\t     "failed to get aux-en gpio\\n");
-\t\tpriv->ti_aux_sel = devm_gpiod_get_optional(dev, "ti-aux-sel", GPIOD_OUT_LOW);
+\t\tpriv->ti_aux_sel = devm_gpiod_get_optional(dev, "ti-aux-sel", GPIOD_OUT_HIGH);
 \t\tif (IS_ERR(priv->ti_aux_sel))
 \t\t\treturn dev_err_probe(dev, PTR_ERR(priv->ti_aux_sel),
 \t\t\t\t\t     "failed to get ti-aux-sel gpio\\n");
-\t\tpriv->ti_aux_oe = devm_gpiod_get_optional(dev, "ti-aux-oe", GPIOD_OUT_LOW);
+\t\tpriv->ti_aux_oe = devm_gpiod_get_optional(dev, "ti-aux-oe", GPIOD_OUT_HIGH);
 \t\tif (IS_ERR(priv->ti_aux_oe))
 \t\t\treturn dev_err_probe(dev, PTR_ERR(priv->ti_aux_oe),
 \t\t\t\t\t     "failed to get ti-aux-oe gpio\\n");
+\t\ttusb544_apply_eq_locked(client);
+\t\tdev_set_drvdata(dev, priv);
+\t\tif (device_create_file(dev, &dev_attr_tusb544_cc1))
+\t\t\tdev_warn(dev, "failed to create tusb544_cc1 sysfs\\n");
 \t\tdev_info(dev, "TI TUSB544 Type-C DisplayPort redriver/mux ready\\n");
 \t}
 
@@ -423,27 +508,9 @@ def patch_slim_ngd():
 def patch_dp_altmode():
     p = KDIR / "drivers/usb/typec/altmodes/displayport.c"
 
-    # 1. Prefer 4-lane DP Pin Assignment C when available (even if dock sets PREFER_MULTI_FUNC; USB 2.0 still works!)
-    replace_once(
-        p,
-        '''\tif (!DP_CONF_GET_PIN_ASSIGN(dp->data.conf)) {
-\t\t/* Is USB together with DP preferred */
-\t\tif (dp->data.status & DP_STATUS_PREFER_MULTI_FUNC &&
-\t\t    pin_assign & DP_PIN_ASSIGN_MULTI_FUNC_MASK)
-\t\t\tpin_assign &= DP_PIN_ASSIGN_MULTI_FUNC_MASK;
-\t\telse if (pin_assign & DP_PIN_ASSIGN_DP_ONLY_MASK) {''',
-        '''\tif (!DP_CONF_GET_PIN_ASSIGN(dp->data.conf)) {
-\t\t/* Prefer 4-lane DP Pin Assignment C for reliable 4K/TV output (USB 2.0 remains active) */
-\t\tif (pin_assign & BIT(DP_PIN_ASSIGN_C))
-\t\t\tpin_assign = BIT(DP_PIN_ASSIGN_C);
-\t\telse if (dp->data.status & DP_STATUS_PREFER_MULTI_FUNC &&
-\t\t    pin_assign & DP_PIN_ASSIGN_MULTI_FUNC_MASK)
-\t\t\tpin_assign &= DP_PIN_ASSIGN_MULTI_FUNC_MASK;
-\t\telse if (pin_assign & DP_PIN_ASSIGN_DP_ONLY_MASK) {''',
-        "dp-altmode-prefer-pin-c",
-    )
-
-    # 2. Route Type-C mux (TUSB544 + AUX GPIOs + QMPPHY) BEFORE signaling HPD=1 to msm_dp
+    # Route Type-C mux (TUSB544 + QMPPHY) BEFORE signaling HPD=1 to msm_dp.
+    # Keep upstream Pin Assignment selection so multi-function docks negotiate Pin D
+    # (2-lane DP 1080p60/4K30 + USB 3.0 + USB 2.0 Host) while pure 4K60 monitors get Pin C.
     replace_once(
         p,
         '''static int dp_altmode_configured(struct dp_altmode *dp)
@@ -476,7 +543,7 @@ def patch_dp_altmode():
 \tsysfs_notify(&dp->alt->dev.kobj, "displayport", "configuration");
 \tsysfs_notify(&dp->alt->dev.kobj, "displayport", "pin_assignment");
 
-\t/* Route external mux/redriver (TUSB544) and AUX GPIOs BEFORE asserting HPD to DRM */
+\t/* Route external mux/redriver (TUSB544) and QMPPHY BEFORE asserting HPD to DRM */
 \tret = dp_altmode_notify(dp);
 
 \t/*
@@ -499,6 +566,255 @@ def patch_dp_altmode():
 \treturn ret;
 }''',
         "dp-altmode-notify-before-hpd",
+    )
+
+
+def patch_qmp_combo_usb_fix():
+    """Fix QMP combo PHY USB3 re-init timeout & pipe_clk double-disable WARN.
+
+    When mdss_dp holds qmp->init_count > 0, dwc3 role-switch calls
+    qmp_combo_usb_exit() (clearing SW_PWRDN) followed by qmp_combo_usb_init()
+    (where qmp_combo_com_init(false) returns early and skips setting SW_PWRDN).
+    Restoring SW_PWRDN in qmp_combo_usb_power_on() fixes the timeout, and
+    checking power_on return values in typec switch/mux callbacks prevents
+    double-disabling gcc_usb3_prim_phy_pipe_clk.
+    """
+    p = KDIR / "drivers/phy/qualcomm/phy-qcom-qmp-combo.c"
+
+    replace_once(
+        p,
+        '''\tqmp_configure(qmp->dev, serdes, cfg->serdes_tbl, cfg->serdes_tbl_num);
+
+\tret = clk_prepare_enable(qmp->pipe_clk);''',
+        '''\tqphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
+
+\tqmp_configure(qmp->dev, serdes, cfg->serdes_tbl, cfg->serdes_tbl_num);
+
+\tret = clk_prepare_enable(qmp->pipe_clk);''',
+        "qmp-combo-usb-restore-sw-pwrdn",
+    )
+
+    replace_once(
+        p,
+        '''\t\tqmp_combo_com_init(qmp, true);
+\t\tif (qmp->usb_init_count)
+\t\t\tqmp_combo_usb_power_on(qmp->usb_phy);
+\t\tif (qmp->dp_init_count)
+\t\t\tcfg->dp_aux_init(qmp);''',
+        '''\t\tqmp_combo_com_init(qmp, true);
+\t\tif (qmp->usb_init_count) {
+\t\t\tif (qmp_combo_usb_power_on(qmp->usb_phy))
+\t\t\t\tqmp->usb_init_count--;
+\t\t}
+\t\tif (qmp->dp_init_count)
+\t\t\tcfg->dp_aux_init(qmp);''',
+        "qmp-combo-switch-check-power-on",
+    )
+
+    replace_once(
+        p,
+        '''\t\tif (new_mode == QMPPHY_MODE_USB3DP || new_mode == QMPPHY_MODE_USB3_ONLY) {
+\t\t\tqmp_combo_usb_power_on(qmp->usb_phy);
+\t\t\tif (!qmp->usb_init_count)
+\t\t\t\tqmp->usb_init_count++;
+\t\t}''',
+        '''\t\tif (new_mode == QMPPHY_MODE_USB3DP || new_mode == QMPPHY_MODE_USB3_ONLY) {
+\t\t\tif (!qmp_combo_usb_power_on(qmp->usb_phy)) {
+\t\t\t\tif (!qmp->usb_init_count)
+\t\t\t\t\tqmp->usb_init_count++;
+\t\t\t} else {
+\t\t\t\tqmp->usb_init_count = 0;
+\t\t\t}
+\t\t}''',
+        "qmp-combo-mux-check-power-on",
+    )
+
+
+def patch_synaptics_panel_follower():
+    """Wire synaptics_tcm as a drm_panel_follower of TD4362 so disabling DSI-1
+    cleanly suspends touch & disables gpio125 IRQ before panel unprepare,
+    avoiding i2c-14 timeout storms & GPI DMA ring exhaustion."""
+    ph = KDIR / "drivers/input/touchscreen/synaptics_tcm/synaptics_tcm_core.h"
+    pc = KDIR / "drivers/input/touchscreen/synaptics_tcm/synaptics_tcm_core.c"
+    pi = KDIR / "drivers/input/touchscreen/synaptics_tcm/synaptics_tcm_i2c.c"
+
+    replace_once(
+        ph,
+        '#include <linux/module.h>',
+        '#include <linux/module.h>\n#include <drm/drm_panel.h>',
+        "syna-tcm-h-include",
+    )
+
+    replace_once(
+        ph,
+        '''#ifdef CONFIG_FB
+\tstruct notifier_block fb_notifier;
+#endif''',
+        '''#ifdef CONFIG_FB
+\tstruct notifier_block fb_notifier;
+#endif
+\tstruct drm_panel_follower panel_follower;
+\tbool panel_follower_registered;''',
+        "syna-tcm-h-follower-field",
+    )
+
+    # Defer i2c probe cleanly until display_panel has registered with drm_panel
+    replace_once(
+        pi,
+        '''static int syna_tcm_i2c_probe(struct i2c_client *i2c)
+{
+\tint retval;''',
+        '''static int syna_tcm_i2c_probe(struct i2c_client *i2c)
+{
+\tint retval;
+
+#ifdef CONFIG_OF
+\tif (drm_is_panel_follower(&i2c->dev)) {
+\t\tstruct device_node *panel_np =
+\t\t\tof_parse_phandle(i2c->dev.of_node, "panel", 0);
+\t\tstruct drm_panel *panel = of_drm_find_panel(panel_np);
+
+\t\tof_node_put(panel_np);
+\t\tif (IS_ERR(panel))
+\t\t\treturn PTR_ERR(panel);
+\t}
+#endif''',
+        "syna-tcm-i2c-defer-for-panel",
+    )
+
+    # In syna_tcm_resume, fall back to reset if chip was power-cycled with lab/ibb
+    # and mark init_okay=true if reset recovers after an early probe race
+    replace_once(
+        pc,
+        '''\tretval = tcm_hcd->sleep(tcm_hcd, false);
+\tif (retval < 0) {
+\t\tLOGE(tcm_hcd->pdev->dev.parent,
+\t\t\t\t"Failed to exit deep sleep\\n");
+\t\tgoto exit;
+\t}''',
+        '''\tretval = tcm_hcd->sleep(tcm_hcd, false);
+\tif (retval < 0) {
+\t\tLOGE(tcm_hcd->pdev->dev.parent,
+\t\t\t\t"Failed to exit deep sleep, resetting\\n");
+\t\tgoto do_reset;
+\t}''',
+        "syna-tcm-resume-reset-fallback",
+    )
+
+    replace_once(
+        pc,
+        '''\tif (tcm_hcd->id_info.mode != MODE_APPLICATION ||
+\t\t\ttcm_hcd->app_status != APP_STATUS_OK) {
+\t\tLOGN(tcm_hcd->pdev->dev.parent,
+\t\t\t\t"Application firmware not running\\n");
+\t\tretval = 0;
+\t\tgoto exit;
+\t}
+
+mod_resume:''',
+        '''\tif (tcm_hcd->id_info.mode != MODE_APPLICATION ||
+\t\t\ttcm_hcd->app_status != APP_STATUS_OK) {
+\t\tLOGN(tcm_hcd->pdev->dev.parent,
+\t\t\t\t"Application firmware not running\\n");
+\t\tretval = 0;
+\t\tgoto exit;
+\t}
+\ttcm_hcd->init_okay = true;
+
+mod_resume:''',
+        "syna-tcm-resume-mark-init-okay",
+    )
+
+    # Add drm_panel_follower callbacks right after syna_tcm_suspend
+    replace_once(
+        pc,
+        '''\ttcm_hcd->in_suspend = true;
+
+\treturn retval;
+}
+
+#define PINCTRL_STATE_ACTIVE''',
+        '''\ttcm_hcd->in_suspend = true;
+
+\treturn retval;
+}
+
+static int syna_tcm_panel_prepared(struct drm_panel_follower *follower)
+{
+\tstruct syna_tcm_hcd *tcm_hcd =
+\t\tcontainer_of(follower, struct syna_tcm_hcd, panel_follower);
+
+\tif ((!tcm_hcd->in_suspend && tcm_hcd->init_okay) || !tcm_hcd->resume_workqueue)
+\t\treturn 0;
+
+\ttcm_hcd->in_suspend = true;
+\tqueue_work(tcm_hcd->resume_workqueue, &tcm_hcd->resume_work);
+\treturn 0;
+}
+
+static int syna_tcm_panel_unpreparing(struct drm_panel_follower *follower)
+{
+\tstruct syna_tcm_hcd *tcm_hcd =
+\t\tcontainer_of(follower, struct syna_tcm_hcd, panel_follower);
+
+\tif (!tcm_hcd->init_okay)
+\t\treturn 0;
+
+\tcancel_work_sync(&tcm_hcd->resume_work);
+\treturn syna_tcm_suspend(&tcm_hcd->pdev->dev);
+}
+
+static const struct drm_panel_follower_funcs syna_tcm_panel_follower_funcs = {
+\t.panel_prepared = syna_tcm_panel_prepared,
+\t.panel_unpreparing = syna_tcm_panel_unpreparing,
+};
+
+#define PINCTRL_STATE_ACTIVE''',
+        "syna-tcm-panel-follower-cbs",
+    )
+
+    # Register follower at end of syna_tcm_probe
+    replace_once(
+        pc,
+        '''\tmod_pool.tcm_hcd = tcm_hcd;
+\tmod_pool.queue_work = true;
+\tqueue_work(mod_pool.workqueue, &mod_pool.work);
+
+\treturn 0;''',
+        '''\tmod_pool.tcm_hcd = tcm_hcd;
+\tmod_pool.queue_work = true;
+\tqueue_work(mod_pool.workqueue, &mod_pool.work);
+
+\tif (drm_is_panel_follower(tcm_hcd->pdev->dev.parent)) {
+\t\ttcm_hcd->panel_follower.funcs = &syna_tcm_panel_follower_funcs;
+\t\tretval = drm_panel_add_follower(tcm_hcd->pdev->dev.parent,
+\t\t\t\t\t\t&tcm_hcd->panel_follower);
+\t\tif (retval < 0)
+\t\t\tLOGE(tcm_hcd->pdev->dev.parent,
+\t\t\t     "Failed to register drm panel follower: %d\\n", retval);
+\t\telse
+\t\t\ttcm_hcd->panel_follower_registered = true;
+\t}
+
+\treturn 0;''',
+        "syna-tcm-panel-follower-register",
+    )
+
+    # Unregister follower in syna_tcm_remove
+    replace_once(
+        pc,
+        '''\tstruct syna_tcm_hcd *tcm_hcd = platform_get_drvdata(pdev);
+\tconst struct syna_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
+
+\tmutex_lock(&mod_pool.mutex);''',
+        '''\tstruct syna_tcm_hcd *tcm_hcd = platform_get_drvdata(pdev);
+\tconst struct syna_tcm_board_data *bdata = tcm_hcd->hw_if->bdata;
+
+\tif (tcm_hcd->panel_follower_registered)
+\t\tdrm_panel_remove_follower(&tcm_hcd->panel_follower);
+
+\tmutex_lock(&mod_pool.mutex);''',
+        "syna-tcm-panel-follower-remove",
     )
 
 
@@ -687,11 +1003,34 @@ def patch_dts():
     )
 
     # 2. Add TUSB544 redriver/mux @ 0x10 on i2c14 (uses gpi_dma1 because FIFO_IF_DISABLE=1 on a98000.i2c)
+    #    Keep vreg_l14a_1p88 always-on (shared by panel@0 & tusb544@10) and link touchscreen@4b to display_panel
+    replace_once(
+        dts,
+        '''\t\tvreg_l14a_1p88: ldo14 {
+\t\t\tregulator-min-microvolt = <1800000>;
+\t\t\tregulator-max-microvolt = <1800000>;
+\t\t\tregulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+\t\t\tregulator-boot-on;
+\t\t};''',
+        '''\t\tvreg_l14a_1p88: ldo14 {
+\t\t\tregulator-min-microvolt = <1800000>;
+\t\t\tregulator-max-microvolt = <1800000>;
+\t\t\tregulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+\t\t\tregulator-always-on;
+\t\t\tregulator-boot-on;
+\t\t};''',
+        "dts-l14a-always-on",
+    )
+
     replace_once(
         dts,
         '''&i2c14 {
     status = "okay";
-    clock-frequency = <400000>;''',
+    clock-frequency = <400000>;
+
+    touchscreen@4b {
+        compatible = "synaptics,tcm-i2c";
+        reg = <0x4b>;''',
         '''&i2c14 {
     status = "okay";
     clock-frequency = <400000>;
@@ -701,11 +1040,13 @@ def patch_dts():
         reg = <0x10>;
         orientation-switch;
         mode-switch;
+        vddio-supply = <&vreg_l14a_1p88>;
         dvdd-en-gpios = <&tlmm 36 GPIO_ACTIVE_HIGH>;
         dp-sw-gpios = <&tlmm 88 GPIO_ACTIVE_HIGH>;
         uart-sel-gpios = <&tlmm 103 GPIO_ACTIVE_HIGH>;
+        mic-sel-gpios = <&pm8998_gpios 17 GPIO_ACTIVE_HIGH>;
+        usbc-asel-gpios = <&pmi8998_gpios 10 GPIO_ACTIVE_HIGH>;
         aux-sel-gpios = <&tlmm 51 GPIO_ACTIVE_HIGH>;
-        aux-en-gpios = <&tlmm 43 GPIO_ACTIVE_HIGH>;
         ti-aux-sel-gpios = <&tlmm 86 GPIO_ACTIVE_HIGH>;
         ti-aux-oe-gpios = <&tlmm 87 GPIO_ACTIVE_HIGH>;
 
@@ -714,8 +1055,64 @@ def patch_dts():
                 remote-endpoint = <&pmi8998_typec_sbu_out>;
             };
         };
-    };''',
-        "dts-tusb544",
+    };
+
+    touchscreen@4b {
+        compatible = "synaptics,tcm-i2c";
+        reg = <0x4b>;
+        panel = <&display_panel>;''',
+        "dts-tusb544-and-touch-panel",
+    )
+
+    # Fix simple-framebuffer ioremap-on-RAM WARN by marking cont_splash_mem no-map
+    replace_once(
+        dts,
+        '''\t\tcont_splash_mem: splash@9d400000 {
+\t\t\treg = <0x00 0x9d400000 0x00 0x2400000>;
+\t\t\tlabel = "cont_splash_region";
+\t\t\tphandle = <0x4d0>;
+\t\t};''',
+        '''\t\tcont_splash_mem: splash@9d400000 {
+\t\t\treg = <0x00 0x9d400000 0x00 0x2400000>;
+\t\t\tno-map;
+\t\t\tlabel = "cont_splash_region";
+\t\t\tphandle = <0x4d0>;
+\t\t};''',
+        "dts-cont-splash-no-map",
+    )
+
+    # Remove redundant qcom,num-strings alongside qcom,enabled-strings on pmi8998_wled
+    replace_once(
+        dts,
+        '''    qcom,enabled-strings = <0 1 2>;        /* 对应 led-strings-list = [01 02 03] */
+    qcom,num-strings = <3>;                /* 使用3串 */''',
+        '''    qcom,enabled-strings = <0 1 2>;        /* 对应 led-strings-list = [01 02 03] */''',
+        "dts-wled-drop-dup-num-strings",
+    )
+
+    # Remove allow-set-time on pm8998_rtc (TZ write-protects SPMI 0x6046, causing ~5,000 log lines/hr)
+    replace_once(
+        dts,
+        '''&pm8998_rtc {
+\tallow-set-time;
+};
+
+''',
+        "",
+        "dts-rtc-no-allow-set-time",
+    )
+
+    # Remove bogus qcom,snps-dwc3 compatible on legacy split &usb_1 node
+    replace_once(
+        dts,
+        '''&usb_1 {
+\tcompatible = "qcom,sdm845-dwc3", "qcom,snps-dwc3", "qcom,dwc3";
+\tstatus = "okay";
+};''',
+        '''&usb_1 {
+\tstatus = "okay";
+};''',
+        "dts-usb1-clean-compat",
     )
 
     # 3. Fix QUATERNARY_MI2S RX/TX sd-lines (factory dtbo: rx-lines=0x1 -> line 0, tx-lines=0x2 -> line 1)
@@ -1075,8 +1472,8 @@ def patch_dts():
     status = "okay";
 };''',
         '''&usb_1_qmpphy {
-    vdda-phy-supply = <&vdda_usb1_ss_core>;   // 880mV
-    vdda-pll-supply = <&vreg_l26a_1p2>;       // 1.2V
+    vdda-phy-supply = <&vreg_l26a_1p2>;       // 1.2V (matches mainline SDM845)
+    vdda-pll-supply = <&vreg_l1a_0p875>;      // 880mV (matches mainline SDM845)
     orientation-switch;
     mode-switch;
     status = "okay";
@@ -1107,8 +1504,10 @@ def patch_dp_audio_fixes():
         "dp-audio-helper-hw-params",
     )
 
-    # 2. dp_audio.c (upstream d858770e86e7 / 0148 + trace log):
-    #    Return 0 instead of -EINVAL when cable is disconnected so PipeWire keeps the profile.
+    # 2. dp_audio.c:
+    #    Return -ENODEV immediately when DP link is off so unplugged boot does not
+    #    stall 15s waiting for ADSP 0x6020 timeouts. r1-desktop-helper restarts
+    #    wireplumber once on TV hotplug if HDMI profile was dropped.
     p_dp = KDIR / "drivers/gpu/drm/msm/dp/dp_audio.c"
     replace_once(
         p_dp,
@@ -1116,9 +1515,11 @@ def patch_dp_audio_fixes():
 \t\trc = -EINVAL;
 \t\tgoto end;
 \t}''',
-        '''\tif (!msm_dp_display->power_on)
-\t\tgoto end;''',
-        "dp-audio-unplugged-ret0",
+        '''\tif (!msm_dp_display->power_on) {
+\t\trc = -ENODEV;
+\t\tgoto end;
+\t}''',
+        "dp-audio-unplugged-enodev",
     )
     replace_once(
         p_dp,
@@ -1270,9 +1671,11 @@ static int q6slim_set_channel_map(''',
 if __name__ == "__main__":
     patch_tusb544()
     patch_dp_altmode()
+    patch_qmp_combo_usb_fix()
+    patch_synaptics_panel_follower()
     patch_sdm845_audio_dp()
     patch_dp_audio_fixes()
     patch_pmi8998_tcpm()
     patch_slim_ngd()
     patch_dts()
-    print("ALL SMARTISAN R1 AUDIO + DP + SIDE KEY PATCHES APPLIED SUCCESSFULLY!")
+    print("ALL SMARTISAN R1 v7 KERNEL PATCHES APPLIED SUCCESSFULLY!")

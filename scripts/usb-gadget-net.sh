@@ -44,7 +44,7 @@ for i in $(seq 1 20); do
 done
 
 if [ -n "$UDC" ]; then
-    echo "$UDC" > "$G/UDC"
+    echo "$UDC" > "$G/UDC" 2>/dev/null || true
 fi
 
 # Assign static IP on usb0

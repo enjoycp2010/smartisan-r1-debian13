@@ -86,6 +86,7 @@ jobs:
             --enable USB_CONFIGFS_ECM \
             --module QCOM_Q6V5_PAS \
             --module SND_SOC_MAX98927 \
+            --module NTFS3_FS \
             --disable TYPEC_QCOM_PMI8998 \
             --enable TYPEC \
             --enable TYPEC_TCPM \
