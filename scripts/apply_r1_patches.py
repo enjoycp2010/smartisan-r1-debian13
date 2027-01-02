@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply Smartisan R1 (trident) Linux 7.1 kernel patches (Golden v7):
+"""Apply Smartisan R1 (trident) Linux 7.1 kernel patches (Golden v7.1):
 1. Audio fixes:
    - Fix qcom-ngd-ctrl PDR/workqueue race so SLIMbus & WCD9340 enumerate reliably when ADSP is already up
    - Disable gpi_dma0 & delete dmas/dma-names on i2c3/i2c12 (FIFO mode); keep gpi_dma1 enabled for i2c14 (a98000.i2c has FIFO_IF_DISABLE=1)
@@ -7,18 +7,19 @@
    - Fix QUATERNARY_MI2S RX/TX sd-lines (RX=0, TX=1 per factory dtbo)
    - Enable stereo dual MAX98927 (Left @ 0x39 + Right @ 0x3a) with sound-name-prefix
    - Fix HDMI/DP stereo TV audio (.hw_params in drm_hdmi_audio_helper, q6afe-dai hw_free, q6asm-dai queue_ptr) and return -ENODEV in dp_audio_prepare when unplugged to avoid 15s ADSP boot stall
-2. USB-C DisplayPort Alt Mode + Dock USB 3.0/2.0 Host + Blind CC1/CC2 Plug-in:
+2. USB-C DisplayPort Alt Mode + Dock USB Host + Blind CC1/CC2 Plug-in:
    - Extend tusb1046.c with ti,tusb544 support matching Smartisan R1 production hardware calibration:
-     gpio103(uart-sel)=1 (UART off on DVT2/MP), pm8998_17(mic-sel)=0 (MIC off), pmi8998_10(usbc-asel)=0 (USB D+/D-),
-     gpio51=0 + gpio88=1 (FSA850 Hi-Z), gpio86=1 + gpio87=1 (ext SBU switch Hi-Z), vddio=vreg_l14a_1p88,
-     and Smartisan EQ/HPD/AUX registers (0x0A/0x0C/0x10/0x11/0x13/0x20-0x23) for both CC1 & CC2
-   - Fix displayport.c dp_altmode_configured() to route mux BEFORE firing HPD=1 (keeping upstream Pin D multi-function preference so docks get 2-lane DP + USB 3.0 + USB 2.0 while pure 4K60 monitors still get 4-lane Pin C)
-   - Fix phy-qcom-qmp-combo.c USB3 PCS SW_PWRDN restore on re-init while DP keeps init_count>0 (fixes phy init timeout & pipe_clk double-disable WARN)
+     gpio103(uart-sel)=1, pm8998_17(mic-sel)=0, pmi8998_10(usbc-asel)=0, gpio51=0 + gpio88=1,
+     gpio86=1 + gpio87=1, vddio=vreg_l14a_1p88, DP EQ registers (0x0C/0x10/0x11) WITHOUT writing
+     0x22=0x84 (which soft-resets the TUSB1044/544 silicon!), and state caching so IRQ_HPD skips redundant I2C writes
+   - Fix displayport.c dp_altmode_configured() to route mux BEFORE firing HPD=1 (keeping upstream Pin D multi-function preference so docks get 2-lane DP + USB Host while pure 4K60 monitors still get 4-lane Pin C)
+   - Fix phy-qcom-qmp-combo.c USB3 PCS SW_PWRDN restore + retry loop across dwc3_core_soft_reset() PHYSOFTRST window + idempotent pipe_clk tracking (eliminates phy init timeout, pipe_clk double-disable WARN, and xHCI MFINDEX=0 lockup)
    - Fix usb_1_qmpphy vdda-phy/vdda-pll supply mapping and remove bogus qcom,snps-dwc3 compatible on &usb_1
    - Add PMI8998 SMB2 Type-C + PDPHY TCPM backend to qcom_pmic_tcpm
 3. Display/Touch/RTC stability:
-   - Keep vreg_l14a_1p88 always-on and wire synaptics_tcm_i2c as a drm_panel_follower of display_panel so disabling DSI-1 (Idea Pills key) cleanly suspends touch without clamping i2c-14 / TUSB544
+   - Keep vreg_l14a_1p88 always-on (shared by panel & TUSB544) while keeping stock early touchscreen@4b probe (guaranteed touch registration on every cold boot)
    - Remove allow-set-time from &pm8998_rtc to stop 5,000 lines/hour TZ-blocked SPMI 0x6046 write spam
+   - Fix cont_splash_mem no-map & pmi8998_wled duplicate num-strings boot warnings
    - Replace bogus OnePlus 6 alert-slider with real Smartisan R1 Idea Pills key (gpio37)
 """
 import pathlib
@@ -103,21 +104,26 @@ def patch_tusb544():
 \tint cc1_ti_aux_sel;
 \tint cc1_aux_ovr;
 \tint cc1_flip;
+\tbool applied;
+\tu8 last_ctl;
+\tu8 last_aux;
+\tint last_aux_sel;
+\tint last_ti_aux_sel;
 
 \t/* Lock General register during accesses */
 \tstruct mutex general_reg_lock;
 };
 
-static void tusb544_apply_eq_locked(struct i2c_client *client)
+static void tusb544_apply_dp_eq_locked(struct i2c_client *client)
 {
-\t/* Smartisan R1 production TUSB544 board trace EQ tuning (drivers/misc/tusb544.c) */
+\t/*
+\t * Smartisan R1 production DP trace EQ tuning (0x0C, 0x10, 0x11).
+\t * NOTE: Do NOT write 0x22=0x84 on this TUSB1044/544 silicon: bit 7 of
+\t * 0x22 soft-resets the chip back to defaults (0x0A=0x01, 0x13=0x00)!
+\t */
 \ti2c_smbus_write_byte_data(client, TUSB544_REG_GENERAL6, 0x60);
 \ti2c_smbus_write_byte_data(client, TUSB544_REG_DP_EQ0,   0x99);
 \ti2c_smbus_write_byte_data(client, TUSB544_REG_DP_EQ1,   0x99);
-\ti2c_smbus_write_byte_data(client, TUSB544_REG_USB_EQ0,  0x22);
-\ti2c_smbus_write_byte_data(client, TUSB544_REG_USB_EQ1,  0xff);
-\ti2c_smbus_write_byte_data(client, TUSB544_REG_USB_CFG0, 0x84);
-\ti2c_smbus_write_byte_data(client, TUSB544_REG_USB_CFG1, 0x03);
 }
 
 static int tusb544_apply_locked(struct tusb1046_priv *priv)
@@ -127,6 +133,7 @@ static int tusb544_apply_locked(struct tusb1046_priv *priv)
 \tbool flipped = (priv->orientation == TYPEC_ORIENTATION_REVERSE);
 \tbool is_dp = false;
 \tint ctl, aux, ret;
+\tint want_aux_sel, want_ti_aux_sel;
 \tu8 mode_bits;
 
 \tswitch (priv->mode) {
@@ -167,6 +174,13 @@ static int tusb544_apply_locked(struct tusb1046_priv *priv)
 \tif (is_dp)
 \t\taux |= flipped ? TUSB544_AUX_SBU_OVR_CC2 : (priv->cc1_aux_ovr & TUSB544_AUX_SBU_OVR_MASK);
 
+\twant_ti_aux_sel = flipped ? 1 : priv->cc1_ti_aux_sel;
+\twant_aux_sel = flipped ? 0 : priv->cc1_aux_sel;
+
+\tif (priv->applied && priv->last_ctl == (u8)ctl && priv->last_aux == (u8)aux &&
+\t    priv->last_aux_sel == want_aux_sel && priv->last_ti_aux_sel == want_ti_aux_sel)
+\t\treturn 0;
+
 \tdev_info(dev, "tusb544 route: mode=%lu flipped=%d ctl=0x%02x aux=0x%02x\\n",
 \t\t priv->mode, flipped, ctl, aux);
 
@@ -189,24 +203,34 @@ static int tusb544_apply_locked(struct tusb1046_priv *priv)
 \tif (priv->ti_aux_oe)
 \t\tgpiod_set_value_cansleep(priv->ti_aux_oe, 1);
 \tif (priv->ti_aux_sel)
-\t\tgpiod_set_value_cansleep(priv->ti_aux_sel, flipped ? 1 : priv->cc1_ti_aux_sel);
+\t\tgpiod_set_value_cansleep(priv->ti_aux_sel, want_ti_aux_sel);
 \tif (priv->aux_sel)
-\t\tgpiod_set_value_cansleep(priv->aux_sel, flipped ? 0 : priv->cc1_aux_sel);
-
-\ttusb544_apply_eq_locked(client);
+\t\tgpiod_set_value_cansleep(priv->aux_sel, want_aux_sel);
 
 \tif (is_dp) {
 \t\tret = i2c_smbus_write_byte_data(client, TUSB1046_REG_GENERAL, ctl);
 \t\tif (ret)
 \t\t\treturn ret;
-\t\treturn i2c_smbus_write_byte_data(client, TUSB544_REG_DP_AUX, aux);
+\t\ttusb544_apply_dp_eq_locked(client);
+\t\tret = i2c_smbus_write_byte_data(client, TUSB544_REG_DP_AUX, aux);
 \t} else {
 \t\t/* Revert AUX override first before clearing FLIPSEL/mode */
 \t\tret = i2c_smbus_write_byte_data(client, TUSB544_REG_DP_AUX, aux);
 \t\tif (ret)
 \t\t\treturn ret;
-\t\treturn i2c_smbus_write_byte_data(client, TUSB1046_REG_GENERAL, ctl);
+\t\tret = i2c_smbus_write_byte_data(client, TUSB1046_REG_GENERAL, ctl);
+\t\tif (!ret)
+\t\t\ttusb544_apply_dp_eq_locked(client);
 \t}
+
+\tif (!ret) {
+\t\tpriv->applied = true;
+\t\tpriv->last_ctl = (u8)ctl;
+\t\tpriv->last_aux = (u8)aux;
+\t\tpriv->last_aux_sel = want_aux_sel;
+\t\tpriv->last_ti_aux_sel = want_ti_aux_sel;
+\t}
+\treturn ret;
 }
 
 static ssize_t tusb544_cc1_show(struct device *dev,
@@ -233,6 +257,7 @@ static ssize_t tusb544_cc1_store(struct device *dev,
 \tpriv->cc1_ti_aux_sel = !!t;
 \tpriv->cc1_aux_ovr = o & TUSB544_AUX_SBU_OVR_MASK;
 \tpriv->cc1_flip = !!f;
+\tpriv->applied = false;
 \ttusb544_apply_locked(priv);
 \tmutex_unlock(&priv->general_reg_lock);
 \treturn count;
@@ -344,7 +369,7 @@ static DEVICE_ATTR_RW(tusb544_cc1);''',
 \t\tif (IS_ERR(priv->ti_aux_oe))
 \t\t\treturn dev_err_probe(dev, PTR_ERR(priv->ti_aux_oe),
 \t\t\t\t\t     "failed to get ti-aux-oe gpio\\n");
-\t\ttusb544_apply_eq_locked(client);
+\t\ttusb544_apply_dp_eq_locked(client);
 \t\tdev_set_drvdata(dev, priv);
 \t\tif (device_create_file(dev, &dev_attr_tusb544_cc1))
 \t\t\tdev_warn(dev, "failed to create tusb544_cc1 sysfs\\n");
@@ -570,28 +595,203 @@ def patch_dp_altmode():
 
 
 def patch_qmp_combo_usb_fix():
-    """Fix QMP combo PHY USB3 re-init timeout & pipe_clk double-disable WARN.
+    """Fix QMP combo PHY USB3 init timeout & pipe_clk double-disable WARN.
 
-    When mdss_dp holds qmp->init_count > 0, dwc3 role-switch calls
-    qmp_combo_usb_exit() (clearing SW_PWRDN) followed by qmp_combo_usb_init()
-    (where qmp_combo_com_init(false) returns early and skips setting SW_PWRDN).
-    Restoring SW_PWRDN in qmp_combo_usb_power_on() fixes the timeout, and
-    checking power_on return values in typec switch/mux callbacks prevents
-    double-disabling gcc_usb3_prim_phy_pipe_clk.
+    1. During Type-C DR_SWAP (Device -> Host), dwc3_core_soft_reset() asserts
+       GUSB3PIPECTL_PHYSOFTRST for ~50ms at the exact moment dp_altmode triggers
+       qmp_combo_typec_mux_set(). The 10ms PHY_INIT_COMPLETE_TIMEOUT expired while
+       PHYSOFTRST was still held, disabling gcc_usb3_prim_phy_pipe_clk and freezing
+       xHCI MFINDEX=0 (so no USB 2.0/3.0 dock devices could enumerate).
+       Fix: restore SW_PWRDN, cleanly pulse SW_RESET -> START_CTRL, and retry
+       up to 6x (covering up to ~240ms) so PHYSTATUS locks once PHYSOFTRST releases.
+    2. Track pipe_clk_enabled explicitly so pipe_clk is never double-disabled
+       across mux_set / switch_set / usb_exit error paths.
+    3. Skip usb_power_on in switch_set when in QMPPHY_MODE_DP_ONLY.
     """
     p = KDIR / "drivers/phy/qualcomm/phy-qcom-qmp-combo.c"
 
     replace_once(
         p,
-        '''\tqmp_configure(qmp->dev, serdes, cfg->serdes_tbl, cfg->serdes_tbl_num);
+        '''\tstruct clk *pipe_clk;
+\tstruct clk_bulk_data *clks;''',
+        '''\tstruct clk *pipe_clk;
+\tbool pipe_clk_enabled;
+\tstruct clk_bulk_data *clks;''',
+        "qmp-combo-pipe-clk-flag",
+    )
 
-\tret = clk_prepare_enable(qmp->pipe_clk);''',
-        '''\tqphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
+    replace_once(
+        p,
+        '''static int qmp_combo_usb_power_on(struct phy *phy)
+{
+\tstruct qmp_combo *qmp = phy_get_drvdata(phy);
+\tconst struct qmp_phy_cfg *cfg = qmp->cfg;
+\tvoid __iomem *serdes = qmp->serdes;
+\tvoid __iomem *tx = qmp->tx;
+\tvoid __iomem *rx = qmp->rx;
+\tvoid __iomem *tx2 = qmp->tx2;
+\tvoid __iomem *rx2 = qmp->rx2;
+\tvoid __iomem *pcs = qmp->pcs;
+\tvoid __iomem *pcs_usb = qmp->pcs_usb;
+\tvoid __iomem *status;
+\tunsigned int val;
+\tint ret;
 
 \tqmp_configure(qmp->dev, serdes, cfg->serdes_tbl, cfg->serdes_tbl_num);
 
-\tret = clk_prepare_enable(qmp->pipe_clk);''',
-        "qmp-combo-usb-restore-sw-pwrdn",
+\tret = clk_prepare_enable(qmp->pipe_clk);
+\tif (ret) {
+\t\tdev_err(qmp->dev, "pipe_clk enable failed err=%d\\n", ret);
+\t\treturn ret;
+\t}
+
+\t/* Tx, Rx, and PCS configurations */
+\tqmp_configure_lane(qmp->dev, tx, cfg->tx_tbl, cfg->tx_tbl_num, 1);
+\tqmp_configure_lane(qmp->dev, tx2, cfg->tx_tbl, cfg->tx_tbl_num, 2);
+
+\tqmp_configure_lane(qmp->dev, rx, cfg->rx_tbl, cfg->rx_tbl_num, 1);
+\tqmp_configure_lane(qmp->dev, rx2, cfg->rx_tbl, cfg->rx_tbl_num, 2);
+
+\tqmp_configure(qmp->dev, pcs, cfg->pcs_tbl, cfg->pcs_tbl_num);
+\tqmp_configure(qmp->dev, qmp->pcs_misc, cfg->pcs_misc_tbl, cfg->pcs_misc_tbl_num);
+
+
+\tif (pcs_usb)
+\t\tqmp_configure(qmp->dev, pcs_usb, cfg->pcs_usb_tbl,
+\t\t\t      cfg->pcs_usb_tbl_num);
+
+\tif (cfg->has_pwrdn_delay)
+\t\tusleep_range(10, 20);
+
+\t/* Pull PHY out of reset state */
+\tqphy_clrbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
+
+\t/* start SerDes and Phy-Coding-Sublayer */
+\tqphy_setbits(pcs, cfg->regs[QPHY_START_CTRL], SERDES_START | PCS_START);
+
+\tstatus = pcs + cfg->regs[QPHY_PCS_STATUS];
+\tret = readl_poll_timeout(status, val, !(val & PHYSTATUS), 200,
+\t\t\tPHY_INIT_COMPLETE_TIMEOUT);
+\tif (ret) {
+\t\tdev_err(qmp->dev, "phy initialization timed-out\\n");
+\t\tgoto err_disable_pipe_clk;
+\t}
+
+\treturn 0;
+
+err_disable_pipe_clk:
+\tclk_disable_unprepare(qmp->pipe_clk);
+
+\treturn ret;
+}
+
+static int qmp_combo_usb_power_off(struct phy *phy)
+{
+\tstruct qmp_combo *qmp = phy_get_drvdata(phy);
+\tconst struct qmp_phy_cfg *cfg = qmp->cfg;
+
+\tclk_disable_unprepare(qmp->pipe_clk);''',
+        '''static int qmp_combo_enable_pipe_clk(struct qmp_combo *qmp)
+{
+\tint ret;
+
+\tif (qmp->pipe_clk_enabled)
+\t\treturn 0;
+
+\tret = clk_prepare_enable(qmp->pipe_clk);
+\tif (!ret)
+\t\tqmp->pipe_clk_enabled = true;
+
+\treturn ret;
+}
+
+static void qmp_combo_disable_pipe_clk(struct qmp_combo *qmp)
+{
+\tif (!qmp->pipe_clk_enabled)
+\t\treturn;
+
+\tclk_disable_unprepare(qmp->pipe_clk);
+\tqmp->pipe_clk_enabled = false;
+}
+
+static int qmp_combo_usb_power_on(struct phy *phy)
+{
+\tstruct qmp_combo *qmp = phy_get_drvdata(phy);
+\tconst struct qmp_phy_cfg *cfg = qmp->cfg;
+\tvoid __iomem *serdes = qmp->serdes;
+\tvoid __iomem *tx = qmp->tx;
+\tvoid __iomem *rx = qmp->rx;
+\tvoid __iomem *tx2 = qmp->tx2;
+\tvoid __iomem *rx2 = qmp->rx2;
+\tvoid __iomem *pcs = qmp->pcs;
+\tvoid __iomem *pcs_usb = qmp->pcs_usb;
+\tvoid __iomem *status;
+\tunsigned int val;
+\tint ret, attempt;
+
+\tfor (attempt = 0; attempt < 6; attempt++) {
+\t\tqphy_setbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
+\t\tqphy_clrbits(pcs, cfg->regs[QPHY_START_CTRL], SERDES_START | PCS_START);
+\t\tqphy_setbits(pcs, cfg->regs[QPHY_PCS_POWER_DOWN_CONTROL], SW_PWRDN);
+
+\t\tqmp_configure(qmp->dev, serdes, cfg->serdes_tbl, cfg->serdes_tbl_num);
+
+\t\tret = qmp_combo_enable_pipe_clk(qmp);
+\t\tif (ret) {
+\t\t\tdev_err(qmp->dev, "pipe_clk enable failed err=%d\\n", ret);
+\t\t\treturn ret;
+\t\t}
+
+\t\t/* Tx, Rx, and PCS configurations */
+\t\tqmp_configure_lane(qmp->dev, tx, cfg->tx_tbl, cfg->tx_tbl_num, 1);
+\t\tqmp_configure_lane(qmp->dev, tx2, cfg->tx_tbl, cfg->tx_tbl_num, 2);
+
+\t\tqmp_configure_lane(qmp->dev, rx, cfg->rx_tbl, cfg->rx_tbl_num, 1);
+\t\tqmp_configure_lane(qmp->dev, rx2, cfg->rx_tbl, cfg->rx_tbl_num, 2);
+
+\t\tqmp_configure(qmp->dev, pcs, cfg->pcs_tbl, cfg->pcs_tbl_num);
+\t\tqmp_configure(qmp->dev, qmp->pcs_misc, cfg->pcs_misc_tbl, cfg->pcs_misc_tbl_num);
+
+\t\tif (pcs_usb)
+\t\t\tqmp_configure(qmp->dev, pcs_usb, cfg->pcs_usb_tbl,
+\t\t\t\t      cfg->pcs_usb_tbl_num);
+
+\t\tif (cfg->has_pwrdn_delay)
+\t\t\tusleep_range(10, 20);
+
+\t\t/* Pull PHY out of reset state */
+\t\tqphy_clrbits(pcs, cfg->regs[QPHY_SW_RESET], SW_RESET);
+
+\t\t/* start SerDes and Phy-Coding-Sublayer */
+\t\tqphy_setbits(pcs, cfg->regs[QPHY_START_CTRL], SERDES_START | PCS_START);
+
+\t\tstatus = pcs + cfg->regs[QPHY_PCS_STATUS];
+\t\tret = readl_poll_timeout(status, val, !(val & PHYSTATUS), 200,
+\t\t\t\t\t PHY_INIT_COMPLETE_TIMEOUT * 2);
+\t\tif (!ret) {
+\t\t\tif (attempt > 0)
+\t\t\t\tdev_info(qmp->dev, "usb3 phy locked on retry %d\\n", attempt);
+\t\t\treturn 0;
+\t\t}
+\t\tmsleep(20);
+\t}
+
+\tdev_err(qmp->dev, "phy initialization timed-out\\n");
+\tgoto err_disable_pipe_clk;
+
+err_disable_pipe_clk:
+\tqmp_combo_disable_pipe_clk(qmp);
+
+\treturn ret;
+}
+
+static int qmp_combo_usb_power_off(struct phy *phy)
+{
+\tstruct qmp_combo *qmp = phy_get_drvdata(phy);
+\tconst struct qmp_phy_cfg *cfg = qmp->cfg;
+
+\tqmp_combo_disable_pipe_clk(qmp);''',
+        "qmp-combo-usb-power-on-retry-and-pipe-clk",
     )
 
     replace_once(
@@ -602,13 +802,11 @@ def patch_qmp_combo_usb_fix():
 \t\tif (qmp->dp_init_count)
 \t\t\tcfg->dp_aux_init(qmp);''',
         '''\t\tqmp_combo_com_init(qmp, true);
-\t\tif (qmp->usb_init_count) {
-\t\t\tif (qmp_combo_usb_power_on(qmp->usb_phy))
-\t\t\t\tqmp->usb_init_count--;
-\t\t}
+\t\tif (qmp->usb_init_count && qmp->qmpphy_mode != QMPPHY_MODE_DP_ONLY)
+\t\t\tqmp_combo_usb_power_on(qmp->usb_phy);
 \t\tif (qmp->dp_init_count)
 \t\t\tcfg->dp_aux_init(qmp);''',
-        "qmp-combo-switch-check-power-on",
+        "qmp-combo-switch-respect-dp-only",
     )
 
     replace_once(
@@ -622,8 +820,6 @@ def patch_qmp_combo_usb_fix():
 \t\t\tif (!qmp_combo_usb_power_on(qmp->usb_phy)) {
 \t\t\t\tif (!qmp->usb_init_count)
 \t\t\t\t\tqmp->usb_init_count++;
-\t\t\t} else {
-\t\t\t\tqmp->usb_init_count = 0;
 \t\t\t}
 \t\t}''',
         "qmp-combo-mux-check-power-on",
@@ -1059,9 +1255,8 @@ def patch_dts():
 
     touchscreen@4b {
         compatible = "synaptics,tcm-i2c";
-        reg = <0x4b>;
-        panel = <&display_panel>;''',
-        "dts-tusb544-and-touch-panel",
+        reg = <0x4b>;''',
+        "dts-tusb544",
     )
 
     # Fix simple-framebuffer ioremap-on-RAM WARN by marking cont_splash_mem no-map
@@ -1672,10 +1867,9 @@ if __name__ == "__main__":
     patch_tusb544()
     patch_dp_altmode()
     patch_qmp_combo_usb_fix()
-    patch_synaptics_panel_follower()
     patch_sdm845_audio_dp()
     patch_dp_audio_fixes()
     patch_pmi8998_tcpm()
     patch_slim_ngd()
     patch_dts()
-    print("ALL SMARTISAN R1 v7 KERNEL PATCHES APPLIED SUCCESSFULLY!")
+    print("ALL SMARTISAN R1 v7.1 KERNEL PATCHES APPLIED SUCCESSFULLY!")
